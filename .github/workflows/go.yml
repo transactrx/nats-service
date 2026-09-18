@@ -21,6 +21,10 @@ jobs:
     - name: Build
       run: go build -mod=vendor -v ./...
 
+    - name: Test client deadlines with embedded NATS
+      working-directory: tests/clientdeadline
+      run: go test -race ./...
+
     - name: Install Docker Compose
       run: |
         sudo apt-get update

@@ -2,8 +2,12 @@ package nats_service_client
 
 import (
 	"bytes"
+	"compress/gzip"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"strconv"
@@ -141,7 +145,29 @@ func NewClientFromConnectionWithOptions(nc *nats.Conn, maxSizeBeforeCompress, ma
 	}
 }
 
+// DoRequest applies one timeout to the initial reply and all response chunks.
+// Deadline expiration retains the legacy nats.ErrTimeout return value.
 func (cl *Client) DoRequest(correlationId, subject string, header Header, data []byte, timeout time.Duration) (*NatsResponseMessage, *nats_service.NatsServiceError, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	reply, serviceErr, err := cl.DoRequestContext(ctx, correlationId, subject, header, data)
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = nats.ErrTimeout
+	}
+	return reply, serviceErr, err
+}
+
+// DoRequestContext uses ctx for the entire request, including response chunks.
+// Cancellation stops local waits and request-chunk serving; it does not cancel
+// a handler already executing on the remote service. Use a deadline to bound
+// waiting for a remote service that never replies.
+func (cl *Client) DoRequestContext(ctx context.Context, correlationId, subject string, header Header, data []byte) (*NatsResponseMessage, *nats_service.NatsServiceError, error) {
+	if ctx == nil {
+		return nil, nil, nats.ErrInvalidContext
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	requestMsg := nats.Msg{}
 
 	if strings.Trim(correlationId, " ") == "" {
@@ -175,7 +201,7 @@ func (cl *Client) DoRequest(correlationId, subject string, header Header, data [
 	var chunkSub *nats.Subscription
 	if len(data) > cl.maxSizeBeforeChunk {
 		var err error
-		chunkSub, err = cl.setupRequestChunkServing(data, &requestMsg, logger)
+		chunkSub, err = cl.setupRequestChunkServing(ctx, data, &requestMsg, logger)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to setup request chunk serving: %w", err)
 		}
@@ -192,7 +218,7 @@ func (cl *Client) DoRequest(correlationId, subject string, header Header, data [
 		logger.Printf("Sending request to %s", subject)
 	}
 
-	msg, reqErr = cl.nc.RequestMsg(&requestMsg, timeout)
+	msg, reqErr = cl.nc.RequestMsgWithContext(ctx, &requestMsg)
 
 	var natsError *nats_service.NatsServiceError
 	var natsResultMsg *NatsResponseMessage
@@ -206,7 +232,7 @@ func (cl *Client) DoRequest(correlationId, subject string, header Header, data [
 		if status == "200" {
 			//	success
 
-			respData, decompressionError := cl.decompressIfCompressionUsed(msg, reqErr, logger)
+			respData, decompressionError := cl.decompressIfCompressionUsed(ctx, msg, logger)
 			if decompressionError != nil {
 				reqErr = fmt.Errorf("invalid response from service:%w", decompressionError)
 				logger.Printf("Request failed in %dμs with error: %v", time.Now().UnixMicro()-startTime, reqErr)
@@ -237,7 +263,8 @@ func (cl *Client) DoRequest(correlationId, subject string, header Header, data [
 	return natsResultMsg, natsError, reqErr
 }
 
-func (cl *Client) decompressIfCompressionUsed(msg *nats.Msg, err error, logger *log.Logger) ([]byte, error) {
+func (cl *Client) decompressIfCompressionUsed(ctx context.Context, msg *nats.Msg, logger *log.Logger) ([]byte, error) {
+	var err error
 	var respData []byte
 	var rawData []byte
 
@@ -251,7 +278,7 @@ func (cl *Client) decompressIfCompressionUsed(msg *nats.Msg, err error, logger *
 		//ChunkLength
 		//ChunkId
 
-		rawData, err = cl.downloadChunks(chunkSubject, msgId, cl.nc.Opts.User, chunksId, chunksCount, logger)
+		rawData, err = cl.downloadChunks(ctx, chunkSubject, msgId, cl.nc.Opts.User, chunksId, chunksCount, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -261,25 +288,51 @@ func (cl *Client) decompressIfCompressionUsed(msg *nats.Msg, err error, logger *
 	}
 
 	if msg.Header.Get(nats_service_common.COMPRESSED_HEADER) == nats_service_common.GZIP_COMPRESSION_TYPE {
-		respData, err = nats_service_common.GUnzipBytes(rawData)
+		reader, readerErr := gzip.NewReader(bytes.NewReader(rawData))
+		if readerErr != nil {
+			return nil, readerErr
+		}
+		defer reader.Close()
+		respData, err = io.ReadAll(contextReader{ctx: ctx, reader: reader})
 		if err != nil {
 			logger.Printf("Error decompressing response: %s", err)
 			return nil, err
 		}
 	} else {
-		respData = msg.Data
+		respData = rawData
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return respData, nil
 }
+
+// contextReader makes decompression observe cancellation without background work.
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
+}
+
 func (cl *Client) GetNatsClient() *nats.Conn {
 	return cl.nc
 }
-func (cl *Client) downloadChunks(subject, messageId, userId, chunksId, count string, logger *log.Logger) ([]byte, error) {
+func (cl *Client) downloadChunks(ctx context.Context, subject, messageId, userId, chunksId, count string, logger *log.Logger) ([]byte, error) {
 
 	chunksCount, err := strconv.Atoi(count)
 	if err != nil {
 		logger.Printf("Error parsing chunks count: %s", err)
 		return nil, err
+	}
+
+	if chunksCount <= 0 {
+		return nil, fmt.Errorf("invalid chunks count: %d", chunksCount)
 	}
 
 	buff := bytes.NewBuffer(nil)
@@ -296,7 +349,7 @@ func (cl *Client) downloadChunks(subject, messageId, userId, chunksId, count str
 		request.Header.Set(nats_service_common.MESSAGE_ID, messageId)
 		request.Header.Set(nats_service_common.USER_ID, userId)
 
-		msg, err := cl.nc.RequestMsg(&request, 30*time.Second)
+		msg, err := cl.nc.RequestMsgWithContext(ctx, &request)
 		if err != nil {
 			logger.Printf("Error downloading chunk: %s", err)
 			return nil, err
@@ -341,12 +394,15 @@ func convertNatsHeaderToHeader(header nats.Header) Header {
 // subject to serve chunk download requests, and sets the chunk metadata headers
 // on the outgoing request message. The caller must defer Unsubscribe on the
 // returned subscription.
-func (cl *Client) setupRequestChunkServing(data []byte, requestMsg *nats.Msg, logger *log.Logger) (*nats.Subscription, error) {
+func (cl *Client) setupRequestChunkServing(ctx context.Context, data []byte, requestMsg *nats.Msg, logger *log.Logger) (*nats.Subscription, error) {
 	chunks := nats_service_common.ChunkByteArray(data, cl.maxSizeBeforeChunk)
 	chunksId := uuid.New().String()
 	chunkSubject := nats.NewInbox()
 
 	sub, err := cl.nc.Subscribe(chunkSubject, func(msg *nats.Msg) {
+		if ctx.Err() != nil {
+			return
+		}
 		indexStr := ""
 		if msg.Header != nil {
 			indexStr = msg.Header.Get(nats_service_common.CHUNK_INDEX)

@@ -577,3 +577,11 @@ func main() {
 ## License
 
 See [LICENSE](LICENSE) file.
+
+### Request deadlines and cancellation
+
+`Client.DoRequestContext(ctx, correlationID, subject, headers, data)` applies the caller's context to the initial reply and every response chunk. Use a context with a deadline for a bounded complete request. Cancellation also removes temporary request-chunk subscriptions; it does not cancel a handler already executing in the remote service.
+
+`Client.DoRequest(..., timeout)` now uses one timeout for the complete request, including response chunks, and preserves `nats.ErrTimeout` on expiration. Previously, each response chunk could wait an additional 30 seconds. A response is returned only after all chunks are successfully reconstructed and decompressed.
+
+The isolated embedded-broker acceptance suite runs with `cd tests/clientdeadline && go test -race ./...`.
