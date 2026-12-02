@@ -28,8 +28,9 @@ type NatService struct {
 	discoverySubscription       *nats.Subscription
 	statsSubscription           *nats.Subscription
 	chunkCache                  *responseCache
-	sweepInterval               time.Duration // how often expired responses are removed from chunkCache
-	inProgress                  atomic.Int64  // see InProgressBytes
+	sweepInterval               time.Duration      // how often expired responses are removed from chunkCache
+	inProgress                  atomic.Int64       // see InProgressBytes
+	responseCounted             func(*NatsMessage) // see SetResponseCountedHook
 	limits                      requestLimits
 	endPoints                   []*NatsEndpoint
 	endpointStats               map[string]*EndPointStats // stats per endpoint path
@@ -128,6 +129,19 @@ func (ns *NatService) CachedResponseBytes() int64 {
 // possible size (twice the answer plus 64 KiB) while it is produced, then at its actual size.
 func (ns *NatService) InProgressBytes() int64 {
 	return ns.inProgress.Load()
+}
+
+// SetResponseCountedHook registers f, called in the request's goroutine right after the library has counted an
+// endpoint's answer in InProgressBytes (the answer, and the gzip buffer at its largest possible size when it will be
+// gzipped), before compressing, caching or sending it. It is called for every successful answer, with the message
+// the endpoint received. A service that counted the answer itself can stop counting it in f: from then on the
+// library counts it, with no moment in between when nobody does. Call it before Start.
+func (ns *NatService) SetResponseCountedHook(f func(*NatsMessage)) error {
+	if ns.subscription != nil {
+		return fmt.Errorf("the response-counted hook must be set before Start: %w", ConfigError)
+	}
+	ns.responseCounted = f
+	return nil
 }
 
 // SetDescription sets a description for the service that will be included in discovery responses.
@@ -478,14 +492,20 @@ func (ns *NatService) handleEndpointCall(endPoint *NatsEndpoint, msg *nats.Msg) 
 		}
 
 		held.add(cap(natsMessage.ResponseBody))
-		if len(natsMessage.ResponseBody) > ns.maxRespSizeToCompress {
+		compress := len(natsMessage.ResponseBody) > ns.maxRespSizeToCompress
+		reserve := 0
+		if compress { // the gzip buffer is counted at its largest possible capacity while it grows, then at its actual one
+			reserve = 2*len(natsMessage.ResponseBody) + 64<<10
+			held.add(reserve)
+		}
+		if ns.responseCounted != nil {
+			ns.responseCounted(natsMessage)
+		}
+		if compress {
 			if ns.debug {
 				natsMessage.Logger.Printf("response size %d is bigger than max size to compress %d,  compressing", len(natsMessage.ResponseBody), ns.maxRespSizeToCompress)
 			}
 			responseMsg.Header.Set(nats_service_common.COMPRESSED_HEADER, nats_service_common.GZIP_COMPRESSION_TYPE)
-			// the gzip buffer is counted at its largest possible capacity while it grows, then at its actual one
-			reserve := 2*len(natsMessage.ResponseBody) + 64<<10
-			held.add(reserve)
 			natsMessage.ResponseBody = nats_service_common.GZipBytes(natsMessage.ResponseBody)
 			held.add(cap(natsMessage.ResponseBody) - reserve)
 			if ns.debug {

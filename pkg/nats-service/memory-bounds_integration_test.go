@@ -284,7 +284,16 @@ func TestInProgressBytes(t *testing.T) {
 	_, _ = rand.Read(answer)
 	inHold := make(chan int64, 1)
 	release := make(chan struct{})
+	var atHook []int64 // InProgressBytes when the library reported each answer counted
+	var hookMu sync.Mutex
 	ns, _ := boundedService(t, "bounds.held", answer, func(ns *nats_service.NatService) {
+		if err := ns.SetResponseCountedHook(func(*nats_service.NatsMessage) {
+			hookMu.Lock()
+			atHook = append(atHook, ns.InProgressBytes())
+			hookMu.Unlock()
+		}); err != nil {
+			t.Fatal(err)
+		}
 		_ = ns.AddEndpoint("hold", func(m *nats_service.NatsMessage) *nats_service.NatsServiceError {
 			inHold <- ns.InProgressBytes()
 			<-release
@@ -347,6 +356,13 @@ func TestInProgressBytes(t *testing.T) {
 		t.Fatalf("download: %v %+v", err, ne)
 	}
 	waitZero("after the download")
+	hookMu.Lock()
+	// the hook ran once per successful answer (the upload's, then the download's), each time with the answer counted:
+	// for the download, the 16 MiB answer and its gzip copy at the largest size (3 x 16 MiB + 64 KiB)
+	if len(atHook) != 2 || atHook[1] < int64(3*len(answer)+64<<10) {
+		t.Fatalf("hook calls %v; want 2, the second with at least %d counted", atHook, 3*len(answer)+64<<10)
+	}
+	hookMu.Unlock()
 	// while it was gzipped: the answer plus the gzip copy at its largest possible size
 	if want := int64(3 * len(answer)); peak.Load() < want {
 		t.Fatalf("answer counted at most %d bytes while it was gzipped, want at least %d", peak.Load(), want)
