@@ -200,3 +200,19 @@ func TestSetRequestLimitsValidation(t *testing.T) {
 		t.Fatal("zero idle TTL accepted")
 	}
 }
+
+// TestResponseCacheReleasedAtExpiry: reading the cache's size removes responses that have expired, so their memory is
+// released when they expire, not at the next sweep; unexpired ones stay and are served.
+func TestResponseCacheReleasedAtExpiry(t *testing.T) {
+	c, clk := testCache(time.Minute, 10*time.Minute)
+	c.set("a", [][]byte{{1}}, 100)
+	clk.add(30 * time.Second)
+	c.set("b", [][]byte{{1}}, 200)
+	clk.add(31 * time.Second) // a idle 61 s: expired; b idle 31 s
+	if got := c.cachedBytes(); got != 200 || c.len() != 1 {
+		t.Fatalf("after a expired: %d bytes, %d entries; want 200, 1 (no sweep ran)", got, c.len())
+	}
+	if _, _, ok := c.chunk("b", 0); !ok {
+		t.Fatal("unexpired response not served")
+	}
+}

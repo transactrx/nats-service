@@ -17,6 +17,11 @@ var (
 	ErrReassemblyBusy  = errors.New("too many requests being reassembled")
 )
 
+// oneMessageHoldBytes: a body sent in a single message that decompresses beyond this (the NATS server's default
+// payload limit) keeps its reassembly slot until its answer has been sent or cached, as a chunked one does, so a small
+// gzipped message cannot leave a large body in memory outside the slot bound.
+const oneMessageHoldBytes = 1 << 20
+
 // DefaultReassemblyWait is how long a request waits for a reassembly slot when the number of requests reassembled
 // at once is limited.
 const DefaultReassemblyWait = 30 * time.Second
@@ -26,7 +31,8 @@ const DefaultReassemblyWait = 30 * time.Second
 type requestLimits struct {
 	maxWireBytes         int           // the reassembled body as sent (gzipped or not)
 	maxDecompressedBytes int           // the body after gunzip
-	slots                chan struct{} // nil: reassembly not limited
+	slots                chan struct{} // large bodies in memory (chunked, or over 1 MiB); nil: reassembly not limited
+	oneSlots             chan struct{} // small bodies sent in one message being decompressed
 	wait                 time.Duration
 }
 
@@ -36,7 +42,12 @@ type requestLimits struct {
 //   - maxDecompressedBytes: the body after gunzip; decompression stops at the limit (a small gzipped message can
 //     expand to any size).
 //   - maxConcurrentReassembly: requests that may be pulling pieces or decompressing at once; the others wait up to
-//     reassemblyWait (DefaultReassemblyWait when 0) and are then refused with 503.
+//     reassemblyWait (DefaultReassemblyWait when 0) and are then refused with 503. A chunked request (a body sent in
+//     pieces: a large one) keeps its slot until its answer has been sent or cached, so at most this many large bodies
+//     are in memory at any time, not only while they are being reassembled. A body sent in one message releases its
+//     slot as soon as it is decompressed, from a separate set of slots, so a small body never waits for a large one.
+//     A body in one message whose gzip trailer gives more than 1 MiB is treated as a large body; one that turns out
+//     larger than its trailer said keeps its slot until answered as well.
 //
 // Zero means no limit for each. A refused request never reaches the endpoint; the caller gets status 413 or 503.
 func (ns *NatService) SetRequestLimits(maxWireBytes, maxDecompressedBytes, maxConcurrentReassembly int, reassemblyWait time.Duration) error {
@@ -52,21 +63,26 @@ func (ns *NatService) SetRequestLimits(maxWireBytes, maxDecompressedBytes, maxCo
 	}
 	if maxConcurrentReassembly > 0 {
 		l.slots = make(chan struct{}, maxConcurrentReassembly)
+		l.oneSlots = make(chan struct{}, maxConcurrentReassembly)
 	}
 	ns.limits = l
 	return nil
 }
 
-// acquireReassembly takes a reassembly slot; the returned function frees it.
-func (ns *NatService) acquireReassembly() (func(), error) {
-	if ns.limits.slots == nil {
+// acquireReassembly takes a reassembly slot (of the large-body or the small-body set); the returned function frees it.
+func (ns *NatService) acquireReassembly(large bool) (func(), error) {
+	slots := ns.limits.oneSlots
+	if large {
+		slots = ns.limits.slots
+	}
+	if slots == nil {
 		return func() {}, nil
 	}
 	t := time.NewTimer(ns.limits.wait)
 	defer t.Stop()
 	select {
-	case ns.limits.slots <- struct{}{}:
-		return func() { <-ns.limits.slots }, nil
+	case slots <- struct{}{}:
+		return func() { <-slots }, nil
 	case <-t.C:
 		return nil, fmt.Errorf("%w: waited %v for a reassembly slot", ErrReassemblyBusy, ns.limits.wait)
 	}
@@ -75,8 +91,9 @@ func (ns *NatService) acquireReassembly() (func(), error) {
 // heldBytes is what one request has added to ns.inProgress (InProgressBytes); release removes all of it when the
 // request's answer has been sent or cached.
 type heldBytes struct {
-	ns *NatService
-	n  int64
+	ns    *NatService
+	n     int64
+	after []func() // run by release: a reassembly slot a chunked request keeps until its answer is sent or cached
 }
 
 func (h *heldBytes) add(n int) {
@@ -90,6 +107,10 @@ func (h *heldBytes) add(n int) {
 func (h *heldBytes) release() {
 	h.ns.inProgress.Add(-h.n)
 	h.n = 0
+	for _, f := range h.after {
+		f()
+	}
+	h.after = nil
 }
 
 // gunzipLimited decompresses the gzip stream formed by pieces into one buffer of at most limit bytes (0: no

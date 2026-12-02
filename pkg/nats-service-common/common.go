@@ -8,6 +8,11 @@ import (
 )
 
 const COMPRESSED_HEADER = "_Compression"
+
+// PRECOMPRESSED_HEADER, set by an endpoint on its ResponseHeader with the value GZIP_COMPRESSION_TYPE, says that its
+// ResponseBody is already gzipped. The service then sends it with COMPRESSED_HEADER as if it had gzipped it itself,
+// without compressing it again, and removes this header from the answer. It never appears on the wire.
+const PRECOMPRESSED_HEADER = "_Precompressed"
 const GZIP_COMPRESSION_TYPE = "gzip"
 
 const STATUS = "status"

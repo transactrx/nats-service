@@ -99,8 +99,16 @@ func (c *responseCache) len() int {
 	return len(c.entries)
 }
 
+// cachedBytes is the memory held by cached responses. Expired responses are removed first: they are never served
+// again, so their memory is released, and stops being counted, at the moment they expire, not at the next sweep.
 func (c *responseCache) cachedBytes() int64 {
+	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for id, e := range c.entries {
+		if c.expired(e, now) {
+			c.removeLocked(id, e)
+		}
+	}
 	return c.bytes
 }

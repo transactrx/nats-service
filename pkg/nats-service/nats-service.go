@@ -492,7 +492,14 @@ func (ns *NatService) handleEndpointCall(endPoint *NatsEndpoint, msg *nats.Msg) 
 		}
 
 		held.add(cap(natsMessage.ResponseBody))
-		compress := len(natsMessage.ResponseBody) > ns.maxRespSizeToCompress
+		// an endpoint may hand over an answer it gzipped itself (PRECOMPRESSED_HEADER): sent as gzipped, not compressed
+		// again, with no gzip buffer to reserve
+		precompressed := responseMsg.Header.Get(nats_service_common.PRECOMPRESSED_HEADER) == nats_service_common.GZIP_COMPRESSION_TYPE
+		if precompressed {
+			responseMsg.Header.Del(nats_service_common.PRECOMPRESSED_HEADER)
+			responseMsg.Header.Set(nats_service_common.COMPRESSED_HEADER, nats_service_common.GZIP_COMPRESSION_TYPE)
+		}
+		compress := !precompressed && len(natsMessage.ResponseBody) > ns.maxRespSizeToCompress
 		reserve := 0
 		if compress { // the gzip buffer is counted at its largest possible capacity while it grows, then at its actual one
 			reserve = 2*len(natsMessage.ResponseBody) + 64<<10
@@ -598,11 +605,30 @@ func (ns *NatService) createNatsMessageFromRequest(endpoint *NatsEndpoint, msg *
 // within the request limits and a reassembly slot.
 // Every buffer is counted in held (InProgressBytes); the pieces stop being counted once the body is built from them.
 func (ns *NatService) reassemble(msg *nats.Msg, messageId string, chunked, compressed bool, held *heldBytes) ([]byte, error) {
-	release, err := ns.acquireReassembly()
+	// A large body uses the large-body slots and keeps its slot until the request's answer has been sent or cached
+	// (held.release): a chunked one, and one sent in a single message whose gzip trailer gives a size beyond
+	// oneMessageHoldBytes. A small one uses the other slots and frees its slot at once, unless it decompresses beyond
+	// oneMessageHoldBytes after all (a trailer that understated the size), then it keeps it too.
+	large := chunked || (compressed && trailerSize([][]byte{msg.Data}) > oneMessageHoldBytes)
+	release, err := ns.acquireReassembly(large)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	kept := false
+	keep := func() {
+		if !kept {
+			kept = true
+			held.after = append(held.after, release)
+		}
+	}
+	defer func() {
+		if !kept {
+			release()
+		}
+	}()
+	if large {
+		keep()
+	}
 	pieces := [][]byte{msg.Data}
 	wire := cap(msg.Data) // the pieces' memory, counted (msg.Data was counted on arrival)
 	if chunked {
@@ -635,6 +661,9 @@ func (ns *NatService) reassemble(msg *nats.Msg, messageId string, chunked, compr
 		return nil, err
 	}
 	held.add(-wire)
+	if len(data) > oneMessageHoldBytes {
+		keep()
+	}
 	return data, nil
 }
 

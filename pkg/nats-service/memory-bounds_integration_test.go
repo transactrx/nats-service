@@ -372,3 +372,164 @@ func TestInProgressBytes(t *testing.T) {
 	}
 	t.Logf("16 MiB answer: %d bytes counted while gzipped, then %d cached and 0 in progress", peak.Load(), ns.CachedResponseBytes())
 }
+
+// TestPrecompressedAnswer: an endpoint that gzipped its answer itself (PRECOMPRESSED_HEADER) has it sent as gzipped,
+// chunked as usual and not compressed again: the ordinary client gets the original bytes, the marker never reaches the
+// wire, and the library counts only the answer's own buffer (no gzip copy to reserve).
+func TestPrecompressedAnswer(t *testing.T) {
+	nurl := boundsNATS(t)
+	original := make([]byte, 5<<20) // incompressible: 18 pieces of 300 KiB
+	_, _ = rand.Read(original)
+	gz := gzipBytes(original)
+	var counted atomic.Int64
+	ns, _ := boundedService(t, "bounds.pre", nil, func(ns *nats_service.NatService) {
+		_ = ns.AddEndpoint("pre", func(m *nats_service.NatsMessage) *nats_service.NatsServiceError {
+			m.ResponseHeader = nats.Header{}
+			m.ResponseHeader.Set(nats_service_common.PRECOMPRESSED_HEADER, nats_service_common.GZIP_COMPRESSION_TYPE)
+			m.ResponseBody = gz
+			return nil
+		})
+		var nsp *nats_service.NatService = ns
+		_ = ns.SetResponseCountedHook(func(*nats_service.NatsMessage) { counted.Store(nsp.InProgressBytes()) })
+	})
+	c, err := nats_service_client.NewLowLevelClientWithChunkingAndCompressionDebug(nurl, 1024*2, 300<<10, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, ne, err := c.DoRequest("", "bounds.pre.pre", nil, nil, 30*time.Second)
+	if err != nil || ne != nil || !bytes.Equal(r.Data, original) {
+		t.Fatalf("precompressed answer: %v %+v", err, ne)
+	}
+	if v := r.Header.Get(nats_service_common.PRECOMPRESSED_HEADER); v != "" {
+		t.Fatalf("the marker reached the wire: %q", v)
+	}
+	if got := counted.Load(); got != int64(cap(gz)) {
+		t.Fatalf("counted %d when the answer was handed over, want only its buffer %d", got, cap(gz))
+	}
+	if ns.CachedResponseBytes() != int64(cap(gz)) {
+		t.Fatalf("cache counts %d, want the answer's buffer %d", ns.CachedResponseBytes(), cap(gz))
+	}
+}
+
+// TestChunkedBodyKeepsItsSlotUntilAnswered: with one reassembly slot, a second chunked (large) upload is reassembled
+// only after the first one's endpoint has answered, so at most one large body is in memory at once; a body sent in
+// one message is not held back by it.
+func TestChunkedBodyKeepsItsSlotUntilAnswered(t *testing.T) {
+	nurl := boundsNATS(t)
+	var mu sync.Mutex
+	var events []string
+	_, _ = boundedService(t, "bounds.keep", nil, func(ns *nats_service.NatService) {
+		if err := ns.SetRequestLimits(0, 0, 1, 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		_ = ns.AddEndpoint("hold", func(m *nats_service.NatsMessage) *nats_service.NatsServiceError {
+			mu.Lock()
+			events = append(events, "start "+string(m.Body[:1]))
+			mu.Unlock()
+			time.Sleep(400 * time.Millisecond)
+			mu.Lock()
+			events = append(events, "end "+string(m.Body[:1]))
+			mu.Unlock()
+			m.ResponseBody = []byte("ok")
+			return nil
+		})
+	})
+	nc, err := nats.Connect(nurl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	var wg sync.WaitGroup
+	for i, tag := range []string{"A", "B"} {
+		wg.Add(1)
+		go func(i int, tag string) {
+			defer wg.Done()
+			time.Sleep(time.Duration(i) * 100 * time.Millisecond)
+			body := append([]byte(tag), make([]byte, 256<<10)...)
+			if s, _ := rawUpload(t, nc, "bounds.keep.hold", body, false, 64<<10, 0); s != "200" {
+				t.Errorf("upload %s: %s", tag, s)
+			}
+		}(i, tag)
+	}
+	time.Sleep(200 * time.Millisecond) // A's endpoint runs; B waits for the slot
+	// a gzipped body in one message has its own slots: answered while A's endpoint still runs
+	small := &nats.Msg{Subject: "bounds.keep.echo", Data: gzipBytes(make([]byte, 8<<10)), Header: nats.Header{}}
+	small.Header.Set(nats_service_common.COMPRESSED_HEADER, nats_service_common.GZIP_COMPRESSION_TYPE)
+	t0 := time.Now()
+	if res, err := nc.RequestMsg(small, time.Second); err != nil || res.Header.Get(nats_service_common.STATUS) != "200" {
+		t.Fatalf("small gzipped body while a large one held its slot: %v", err)
+	} else if d := time.Since(t0); d > 150*time.Millisecond {
+		t.Fatalf("small gzipped body waited %v behind the large one", d)
+	}
+	wg.Wait()
+	if got := fmt.Sprint(events); got != "[start A end A start B end B]" {
+		t.Fatalf("events %s: the second large body was handled while the first was in memory", got)
+	}
+}
+
+// TestOneMessageBodiesStayBounded: a gzipped body sent in one message cannot evade the limits: it is refused (413)
+// beyond the decompressed limit, and one over 1 MiB is a large body that keeps its slot until its endpoint has
+// answered, so with one slot a second such body is decompressed only after the first was answered. A small gzipped
+// body uses the other slots and is not held back.
+func TestOneMessageBodiesStayBounded(t *testing.T) {
+	nurl := boundsNATS(t)
+	var mu sync.Mutex
+	var events []string
+	_, _ = boundedService(t, "bounds.one", nil, func(ns *nats_service.NatService) {
+		if err := ns.SetRequestLimits(1<<20, 4<<20, 1, 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		_ = ns.AddEndpoint("hold", func(m *nats_service.NatsMessage) *nats_service.NatsServiceError {
+			mu.Lock()
+			events = append(events, "start "+string(m.Body[:1]))
+			mu.Unlock()
+			time.Sleep(400 * time.Millisecond)
+			mu.Lock()
+			events = append(events, "end "+string(m.Body[:1]))
+			mu.Unlock()
+			m.ResponseBody = []byte("ok")
+			return nil
+		})
+	})
+	nc, err := nats.Connect(nurl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	send := func(subject string, body []byte, timeout time.Duration) string {
+		m := &nats.Msg{Subject: subject, Data: gzipBytes(body), Header: nats.Header{}}
+		m.Header.Set(nats_service_common.COMPRESSED_HEADER, nats_service_common.GZIP_COMPRESSION_TYPE)
+		res, err := nc.RequestMsg(m, timeout)
+		if err != nil {
+			return err.Error()
+		}
+		return res.Header.Get(nats_service_common.STATUS)
+	}
+	if s := send("bounds.one.hold", make([]byte, 5<<20), 5*time.Second); s != "413" { // 5 MiB of zeros, a few KiB gzipped
+		t.Fatalf("one message expanding beyond the decompressed limit: %s", s)
+	}
+	var wg sync.WaitGroup
+	for i, tag := range []string{"A", "B"} {
+		wg.Add(1)
+		go func(i int, tag string) {
+			defer wg.Done()
+			time.Sleep(time.Duration(i) * 100 * time.Millisecond)
+			if s := send("bounds.one.hold", append([]byte(tag), make([]byte, 2<<20)...), 5*time.Second); s != "200" {
+				t.Errorf("2 MiB one-message body %s: %s", tag, s)
+			}
+		}(i, tag)
+	}
+	time.Sleep(200 * time.Millisecond) // A's endpoint runs and A keeps its slot
+	t0 := time.Now()
+	if s := send("bounds.one.echo", make([]byte, 64<<10), time.Second); s != "200" {
+		t.Fatalf("small gzipped body: %s", s)
+	}
+	small := time.Since(t0)
+	wg.Wait()
+	if got := fmt.Sprint(events); got != "[start A end A start B end B]" {
+		t.Fatalf("events %s: a second large body was decompressed while the first was in memory", got)
+	}
+	if small > 150*time.Millisecond { // small bodies have their own slots
+		t.Fatalf("small gzipped body waited %v behind a large one", small)
+	}
+}
