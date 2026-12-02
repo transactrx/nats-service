@@ -72,10 +72,31 @@ func (ns *NatService) acquireReassembly() (func(), error) {
 	}
 }
 
+// heldBytes is what one request has added to ns.inProgress (InProgressBytes); release removes all of it when the
+// request's answer has been sent or cached.
+type heldBytes struct {
+	ns *NatService
+	n  int64
+}
+
+func (h *heldBytes) add(n int) {
+	if h == nil || n == 0 {
+		return
+	}
+	h.n += int64(n)
+	h.ns.inProgress.Add(int64(n))
+}
+
+func (h *heldBytes) release() {
+	h.ns.inProgress.Add(-h.n)
+	h.n = 0
+}
+
 // gunzipLimited decompresses the gzip stream formed by pieces into one buffer of at most limit bytes (0: no
 // limit). The output buffer is sized from the gzip trailer's length field (capped at the limit), so a stream whose
-// trailer is honest is decompressed without regrowing.
-func gunzipLimited(pieces [][]byte, limit int) ([]byte, error) {
+// trailer is honest is decompressed without regrowing. Every output buffer is counted in held (nil: not counted)
+// before it is allocated.
+func gunzipLimited(pieces [][]byte, limit int, held *heldBytes) ([]byte, error) {
 	readers := make([]io.Reader, len(pieces))
 	total := 0
 	for i, p := range pieces {
@@ -91,6 +112,7 @@ func gunzipLimited(pieces [][]byte, limit int) ([]byte, error) {
 	if limit > 0 && hint > limit {
 		hint = limit
 	}
+	held.add(max(hint, 512))
 	buf := make([]byte, 0, max(hint, 512))
 	for {
 		if len(buf) == cap(buf) {
@@ -110,7 +132,10 @@ func gunzipLimited(pieces [][]byte, limit int) ([]byte, error) {
 			if limit > 0 && grown > limit {
 				grown = limit
 			}
+			held.add(grown)
+			old := cap(buf)
 			buf = append(append(make([]byte, 0, grown), buf...), probe[0])
+			held.add(-old)
 			continue
 		}
 		n, err := r.Read(buf[len(buf):cap(buf)])

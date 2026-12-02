@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dlclark/regexp2"
@@ -28,6 +29,7 @@ type NatService struct {
 	statsSubscription           *nats.Subscription
 	chunkCache                  *responseCache
 	sweepInterval               time.Duration // how often expired responses are removed from chunkCache
+	inProgress                  atomic.Int64  // see InProgressBytes
 	limits                      requestLimits
 	endPoints                   []*NatsEndpoint
 	endpointStats               map[string]*EndPointStats // stats per endpoint path
@@ -117,6 +119,15 @@ func (ns *NatService) ResponseRetentionBound() time.Duration {
 // until they are removed.
 func (ns *NatService) CachedResponseBytes() int64 {
 	return ns.chunkCache.cachedBytes()
+}
+
+// InProgressBytes is the memory the library holds for requests being handled, outside the response cache: each
+// request's body from its arrival (and every piece and buffer while it is reassembled) until its answer has been sent
+// or cached, and the endpoint's answer with its gzip copy from the endpoint's return until then. Together with
+// CachedResponseBytes it is what the library holds for requests and answers. The gzip copy is counted at its largest
+// possible size (twice the answer plus 64 KiB) while it is produced, then at its actual size.
+func (ns *NatService) InProgressBytes() int64 {
+	return ns.inProgress.Load()
 }
 
 // SetDescription sets a description for the service that will be included in discovery responses.
@@ -384,8 +395,13 @@ func (ns *NatService) Start() error {
 func (ns *NatService) handleEndpointCall(endPoint *NatsEndpoint, msg *nats.Msg) {
 
 	startTime := time.Now().UnixMicro()
+	// The request's body, its reassembly buffers and the endpoint's answer are counted in InProgressBytes until the
+	// answer has been sent or cached (then CachedResponseBytes counts what stays).
+	held := &heldBytes{ns: ns}
+	defer held.release()
+	held.add(cap(msg.Data))
 	responseMsg := nats.Msg{}
-	natsMessage, requestErr := ns.createNatsMessageFromRequest(endPoint, msg)
+	natsMessage, requestErr := ns.createNatsMessageFromRequest(endPoint, msg, held)
 	if requestErr != nil {
 		natError := NewValidationError("error parsing request", 400, requestErr)
 		switch { // the endpoint did not run; status and body agree
@@ -461,12 +477,17 @@ func (ns *NatService) handleEndpointCall(endPoint *NatsEndpoint, msg *nats.Msg) 
 			responseMsgLog = natsMessage.ResponseBody[:1024]
 		}
 
+		held.add(cap(natsMessage.ResponseBody))
 		if len(natsMessage.ResponseBody) > ns.maxRespSizeToCompress {
 			if ns.debug {
 				natsMessage.Logger.Printf("response size %d is bigger than max size to compress %d,  compressing", len(natsMessage.ResponseBody), ns.maxRespSizeToCompress)
 			}
 			responseMsg.Header.Set(nats_service_common.COMPRESSED_HEADER, nats_service_common.GZIP_COMPRESSION_TYPE)
+			// the gzip buffer is counted at its largest possible capacity while it grows, then at its actual one
+			reserve := 2*len(natsMessage.ResponseBody) + 64<<10
+			held.add(reserve)
 			natsMessage.ResponseBody = nats_service_common.GZipBytes(natsMessage.ResponseBody)
+			held.add(cap(natsMessage.ResponseBody) - reserve)
 			if ns.debug {
 				natsMessage.Logger.Printf("response size after compression %d", len(natsMessage.ResponseBody))
 			}
@@ -509,7 +530,7 @@ func (ns *NatService) handleEndpointCall(endPoint *NatsEndpoint, msg *nats.Msg) 
 	}
 }
 
-func (ns *NatService) createNatsMessageFromRequest(endpoint *NatsEndpoint, msg *nats.Msg) (*NatsMessage, error) {
+func (ns *NatService) createNatsMessageFromRequest(endpoint *NatsEndpoint, msg *nats.Msg, held *heldBytes) (*NatsMessage, error) {
 	var messageId string
 	var userId string
 
@@ -523,7 +544,7 @@ func (ns *NatService) createNatsMessageFromRequest(endpoint *NatsEndpoint, msg *
 	chunked := msg.Header != nil && msg.Header.Get(nats_service_common.CHUNKED_SUBJECT) != ""
 	compressed := msg.Header != nil && msg.Header.Get(nats_service_common.COMPRESSED_HEADER) == nats_service_common.GZIP_COMPRESSION_TYPE
 	if chunked || compressed {
-		data, err := ns.reassemble(msg, messageId, chunked, compressed)
+		data, err := ns.reassemble(msg, messageId, chunked, compressed, held)
 		if err != nil {
 			return nil, err
 		}
@@ -555,32 +576,45 @@ func (ns *NatService) createNatsMessageFromRequest(endpoint *NatsEndpoint, msg *
 
 // reassemble pulls a chunked request's pieces (reassemble before decompression) and un-gzips a compressed one,
 // within the request limits and a reassembly slot.
-func (ns *NatService) reassemble(msg *nats.Msg, messageId string, chunked, compressed bool) ([]byte, error) {
+// Every buffer is counted in held (InProgressBytes); the pieces stop being counted once the body is built from them.
+func (ns *NatService) reassemble(msg *nats.Msg, messageId string, chunked, compressed bool, held *heldBytes) ([]byte, error) {
 	release, err := ns.acquireReassembly()
 	if err != nil {
 		return nil, err
 	}
 	defer release()
 	pieces := [][]byte{msg.Data}
+	wire := cap(msg.Data) // the pieces' memory, counted (msg.Data was counted on arrival)
 	if chunked {
 		chunkSubject := msg.Header.Get(nats_service_common.CHUNKED_SUBJECT)
 		chunksId := msg.Header.Get(nats_service_common.CHUNKS_ID)
 		chunksCount := msg.Header.Get(nats_service_common.CHUNKED_LENGTH)
-		pieces, err = ns.downloadRequestChunks(chunkSubject, messageId, chunksId, chunksCount, ns.limits.maxWireBytes, createLogger(messageId))
+		pieces, err = ns.downloadRequestChunks(chunkSubject, messageId, chunksId, chunksCount, ns.limits.maxWireBytes, held, createLogger(messageId))
 		if err != nil {
 			return nil, fmt.Errorf("failed to download request chunks: %w", err)
+		}
+		wire = 0 // msg.Data (the first message) stays reachable and counted
+		for _, p := range pieces {
+			wire += cap(p)
 		}
 	} else if ns.limits.maxWireBytes > 0 && len(msg.Data) > ns.limits.maxWireBytes {
 		return nil, fmt.Errorf("%w: %d bytes", ErrRequestTooLarge, len(msg.Data))
 	}
 	if !compressed {
-		return join(pieces), nil
+		if len(pieces) == 1 {
+			return pieces[0], nil
+		}
+		data := join(pieces)
+		held.add(cap(data))
+		held.add(-wire)
+		return data, nil
 	}
-	data, err := gunzipLimited(pieces, ns.limits.maxDecompressedBytes)
+	data, err := gunzipLimited(pieces, ns.limits.maxDecompressedBytes, held)
 	if err != nil {
 		log.Printf("error unzipping message: %v", err)
 		return nil, err
 	}
+	held.add(-wire)
 	return data, nil
 }
 

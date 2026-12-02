@@ -147,12 +147,21 @@ func TestGunzipLimited(t *testing.T) {
 		t.Fatalf("trailer size %d", got)
 	}
 	for _, limit := range []int{0, len(data)} {
-		out, err := gunzipLimited(pieces, limit)
+		ns := &NatService{}
+		held := &heldBytes{ns: ns}
+		out, err := gunzipLimited(pieces, limit, held)
 		if err != nil || !bytes.Equal(out, data) || cap(out) != len(data) {
 			t.Fatalf("limit %d: %d bytes cap %d %v", limit, len(out), cap(out), err)
 		}
+		if ns.InProgressBytes() != int64(cap(out)) { // the output buffer is counted, at its capacity
+			t.Fatalf("limit %d: counted %d, buffer %d", limit, ns.InProgressBytes(), cap(out))
+		}
+		held.release()
+		if ns.InProgressBytes() != 0 {
+			t.Fatalf("released, still counted %d", ns.InProgressBytes())
+		}
 	}
-	if _, err := gunzipLimited(pieces, len(data)-1); !errors.Is(err, ErrRequestTooLarge) {
+	if _, err := gunzipLimited(pieces, len(data)-1, nil); !errors.Is(err, ErrRequestTooLarge) {
 		t.Fatalf("one byte over the limit: %v", err)
 	}
 
@@ -160,7 +169,7 @@ func TestGunzipLimited(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	_, err := gunzipLimited([][]byte{bomb}, 1<<20)
+	_, err := gunzipLimited([][]byte{bomb}, 1<<20, nil)
 	runtime.ReadMemStats(&after)
 	if !errors.Is(err, ErrRequestTooLarge) {
 		t.Fatalf("bomb: %v", err)
@@ -173,7 +182,7 @@ func TestGunzipLimited(t *testing.T) {
 	// a trailer that lies (claims 1 GiB) cannot make the buffer exceed the limit
 	liar := append([]byte{}, z...)
 	copy(liar[len(liar)-4:], []byte{0, 0, 0, 0x40})
-	if _, err := gunzipLimited([][]byte{liar}, 2<<20); !errors.Is(err, ErrRequestTooLarge) {
+	if _, err := gunzipLimited([][]byte{liar}, 2<<20, nil); !errors.Is(err, ErrRequestTooLarge) {
 		t.Fatalf("lying trailer: %v", err)
 	}
 }

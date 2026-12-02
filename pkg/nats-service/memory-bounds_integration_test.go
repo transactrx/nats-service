@@ -274,3 +274,85 @@ func TestResponseCacheLifetimes(t *testing.T) {
 		t.Fatalf("client download: %v %+v", err, ne)
 	}
 }
+
+// TestInProgressBytes: the library counts a request's body while the endpoint runs, and an answer with its gzip copy
+// from the endpoint's return until it is cached, however long compression takes; afterwards only the cache counts
+// the answer, and nothing stays counted in InProgressBytes.
+func TestInProgressBytes(t *testing.T) {
+	nurl := boundsNATS(t)
+	answer := make([]byte, 16<<20) // incompressible: gzipping it takes a measurable time
+	_, _ = rand.Read(answer)
+	inHold := make(chan int64, 1)
+	release := make(chan struct{})
+	ns, _ := boundedService(t, "bounds.held", answer, func(ns *nats_service.NatService) {
+		_ = ns.AddEndpoint("hold", func(m *nats_service.NatsMessage) *nats_service.NatsServiceError {
+			inHold <- ns.InProgressBytes()
+			<-release
+			m.ResponseBody = []byte("ok")
+			return nil
+		})
+	})
+	nc, err := nats.Connect(nurl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	waitZero := func(what string) {
+		t.Helper()
+		for i := 0; ns.InProgressBytes() != 0; i++ {
+			if i > 200 {
+				t.Fatalf("%s: %d bytes still counted", what, ns.InProgressBytes())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	body := make([]byte, 4<<20)
+	_, _ = rand.Read(body)
+	done := make(chan string, 1)
+	go func() { s, _ := rawUpload(t, nc, "bounds.held.hold", gzipBytes(body), true, 256<<10, 0); done <- s }()
+	if n := <-inHold; n < int64(len(body)) {
+		t.Fatalf("while the endpoint runs: %d bytes counted, body %d", n, len(body))
+	} else {
+		t.Logf("4 MiB upload while its endpoint runs: %d bytes counted", n)
+	}
+	close(release)
+	if s := <-done; s != "200" {
+		t.Fatalf("upload: %s", s)
+	}
+	waitZero("after the upload")
+
+	var peak atomic.Int64
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if n := ns.InProgressBytes(); n > peak.Load() {
+				peak.Store(n)
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+	}()
+	c, err := nats_service_client.NewLowLevelClientWithChunkingAndCompressionDebug(nurl, 1024*2, 300<<10, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, ne, err := c.DoRequest("", "bounds.held.download", nil, nil, 30*time.Second)
+	close(stop)
+	if err != nil || ne != nil || !bytes.Equal(r.Data, answer) {
+		t.Fatalf("download: %v %+v", err, ne)
+	}
+	waitZero("after the download")
+	// while it was gzipped: the answer plus the gzip copy at its largest possible size
+	if want := int64(3 * len(answer)); peak.Load() < want {
+		t.Fatalf("answer counted at most %d bytes while it was gzipped, want at least %d", peak.Load(), want)
+	}
+	if ns.CachedResponseBytes() < int64(len(answer)) {
+		t.Fatalf("cache counts %d after the download", ns.CachedResponseBytes())
+	}
+	t.Logf("16 MiB answer: %d bytes counted while gzipped, then %d cached and 0 in progress", peak.Load(), ns.CachedResponseBytes())
+}

@@ -206,8 +206,8 @@ func (ns *NatService) validateAndGetChunkRequestInfo(chunkReq *nats.Msg) (string
 // This mirrors the client-side downloadChunks but runs on the server to
 // reassemble chunked request payloads. It returns the pieces as received (no
 // copy into a growing buffer) and stops as soon as their total would exceed
-// maxBytes (0: no limit).
-func (ns *NatService) downloadRequestChunks(subject, messageId, chunksId, count string, maxBytes int, logger *log.Logger) ([][]byte, error) {
+// maxBytes (0: no limit). Every piece received is counted in held.
+func (ns *NatService) downloadRequestChunks(subject, messageId, chunksId, count string, maxBytes int, held *heldBytes, logger *log.Logger) ([][]byte, error) {
 	chunksCount, err := strconv.Atoi(count)
 	if err != nil {
 		logger.Printf("Error parsing request chunks count: %s", err)
@@ -235,6 +235,7 @@ func (ns *NatService) downloadRequestChunks(subject, messageId, chunksId, count 
 			logger.Printf("Error downloading request chunk %d: %s", i, err)
 			return nil, err
 		}
+		held.add(cap(msg.Data))
 
 		if msg.Header.Get(nats_service_common.STATUS) == "200" {
 			total += len(msg.Data)
