@@ -185,6 +185,18 @@ func TestGunzipLimited(t *testing.T) {
 	if _, err := gunzipLimited([][]byte{liar}, 2<<20, nil); !errors.Is(err, ErrRequestTooLarge) {
 		t.Fatalf("lying trailer: %v", err)
 	}
+
+	// without a limit (every service that does not call SetRequestLimits), a tiny message whose trailer claims about
+	// 4 GiB must not allocate that: the buffer is sized by what deflate can produce from its bytes
+	tiny := gz(t, []byte("hello"))
+	copy(tiny[len(tiny)-4:], []byte{0xff, 0xff, 0xff, 0xff})
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, _ = gunzipLimited([][]byte{tiny}, 0, nil) // the false size then fails gzip's own length check
+	runtime.ReadMemStats(&after)
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 1<<20 {
+		t.Fatalf("a %d-byte message claiming 4 GiB allocated %d bytes", len(tiny), alloc)
+	}
 }
 
 // TestSetRequestLimitsValidation: negative values are refused.

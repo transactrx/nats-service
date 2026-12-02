@@ -129,7 +129,13 @@ func gunzipLimited(pieces [][]byte, limit int, held *heldBytes) ([]byte, error) 
 		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
 	}
 	defer r.Close()
+	// The trailer's size is the sender's claim: the buffer is never sized beyond what deflate can produce from these
+	// bytes (maxDeflateRatio), so a false trailer cannot make it allocate more than the real output could need, with
+	// or without a limit; nor beyond the limit.
 	hint := trailerSize(pieces)
+	if hint > total*maxDeflateRatio {
+		hint = total * maxDeflateRatio
+	}
 	if limit > 0 && hint > limit {
 		hint = limit
 	}
@@ -169,6 +175,10 @@ func gunzipLimited(pieces [][]byte, limit int, held *heldBytes) ([]byte, error) 
 		}
 	}
 }
+
+// maxDeflateRatio bounds deflate's expansion: a compressed byte decodes to at most about 1032 bytes (RFC 1951: a
+// 258-byte match in under 2 bits).
+const maxDeflateRatio = 1032
 
 // trailerSize reads the gzip trailer's ISIZE (the uncompressed length modulo 2^32) from the last 4 bytes of the
 // stream. It is only a sizing hint.
