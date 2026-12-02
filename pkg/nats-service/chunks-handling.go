@@ -181,7 +181,7 @@ func (ns *NatService) validateAndGetChunkRequestInfo(chunkReq *nats.Msg) (string
 		return "", -1, nil, errors.New("CHUNKS_ID not in cache")
 	}
 
-	if chunkIndex > len(chunks.Value()) {
+	if chunkIndex < 0 || chunkIndex >= len(chunks.Value()) {
 		natsErr := NatsServiceError{Status: 400, ErrorMessage: fmt.Sprintf("chunkIndex %d is out of range", chunkIndex), ApiStatusCode: 400}
 		errorData, err := json.Marshal(natsErr)
 		if err != nil {
