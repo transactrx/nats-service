@@ -14,7 +14,6 @@ import (
 
 	"github.com/dlclark/regexp2"
 	"github.com/google/uuid"
-	"github.com/jellydator/ttlcache/v3"
 	"github.com/nats-io/nats.go"
 	nats_service_common "github.com/transactrx/nats-service/pkg/nats-service-common"
 )
@@ -27,7 +26,9 @@ type NatService struct {
 	chunkedReceiverSubscription *nats.Subscription
 	discoverySubscription       *nats.Subscription
 	statsSubscription           *nats.Subscription
-	chunkCache                  *ttlcache.Cache[string, [][]byte]
+	chunkCache                  *responseCache
+	sweepInterval               time.Duration // how often expired responses are removed from chunkCache
+	limits                      requestLimits
 	endPoints                   []*NatsEndpoint
 	endpointStats               map[string]*EndPointStats // stats per endpoint path
 	endpointStatsMu             sync.Mutex                // guards endpointStats (handlers run concurrently)
@@ -89,6 +90,35 @@ func (ns *NatService) GetNatsService() *nats.Conn {
 	return ns.nc
 }
 
+// SetResponseCacheLifetime sets how long the pieces of a chunked response stay in memory. A response is removed
+// idleTTL after its last piece fetch (or after it was cached, if never fetched), and in any case maxLifetime after it
+// was cached, however often its pieces are fetched. Expired responses are never served and are removed every
+// sweepInterval. Call it before Start. Defaults: DefaultResponseIdleTTL, DefaultResponseMaxLifetime,
+// DefaultCacheSweepInterval.
+func (ns *NatService) SetResponseCacheLifetime(idleTTL, maxLifetime, sweepInterval time.Duration) error {
+	if idleTTL <= 0 || maxLifetime <= 0 || sweepInterval <= 0 {
+		return fmt.Errorf("response cache lifetimes must be positive: %w", ConfigError)
+	}
+	if ns.subscription != nil {
+		return fmt.Errorf("response cache lifetimes must be set before Start: %w", ConfigError)
+	}
+	ns.chunkCache = newResponseCache(idleTTL, maxLifetime)
+	ns.sweepInterval = sweepInterval
+	return nil
+}
+
+// ResponseRetentionBound is the longest a chunked response can stay in memory after it was cached: its maximum
+// lifetime plus one sweep interval.
+func (ns *NatService) ResponseRetentionBound() time.Duration {
+	return ns.chunkCache.maxLifetime + ns.sweepInterval
+}
+
+// CachedResponseBytes is the memory currently held by cached chunked responses (the capacity of their buffers),
+// until they are removed.
+func (ns *NatService) CachedResponseBytes() int64 {
+	return ns.chunkCache.cachedBytes()
+}
+
 // SetDescription sets a description for the service that will be included in discovery responses.
 // This should be called before Start() to ensure the description is available during discovery.
 func (ns *NatService) SetDescription(description string) {
@@ -146,7 +176,8 @@ func NewLowLevelDebug(basePath, natsQueueName, natsUrl, natsToken, natsKey strin
 		queueName:             natsQueueName,
 		maxRespSizeToCompress: maxRespSizeToCompress,
 		maxRespSizeToChunk:    maxRespSizeToChunk,
-		chunkCache:            ttlcache.New[string, [][]byte](),
+		chunkCache:            newResponseCache(DefaultResponseIdleTTL, DefaultResponseMaxLifetime),
+		sweepInterval:         DefaultCacheSweepInterval,
 		endpointStats:         make(map[string]*EndPointStats),
 		instanceId:            instanceId,
 		startTime:             time.Now(),
@@ -357,13 +388,20 @@ func (ns *NatService) handleEndpointCall(endPoint *NatsEndpoint, msg *nats.Msg) 
 	natsMessage, requestErr := ns.createNatsMessageFromRequest(endPoint, msg)
 	if requestErr != nil {
 		natError := NewValidationError("error parsing request", 400, requestErr)
+		switch { // the endpoint did not run; status and body agree
+		case errors.Is(requestErr, ErrRequestTooLarge):
+			natError.Status, natError.ApiStatusCode, natError.ErrorMessage = 413, 413, "request too large"
+		case errors.Is(requestErr, ErrReassemblyBusy):
+			natError.Status, natError.ApiStatusCode, natError.ErrorMessage = 503, 503, "service busy: too many requests being reassembled"
+		}
+		status := natError.Status
 		responseMsg.Header = nats.Header{}
-		responseMsg.Header.Set(nats_service_common.STATUS, "400")
+		responseMsg.Header.Set(nats_service_common.STATUS, strconv.Itoa(status))
 		jsonBA, jsonError := json.Marshal(natError)
 
 		if jsonError != nil {
 			errorMsg := fmt.Sprintf("error creating json from response: %v", jsonError)
-			natsMessage.Logger.Print(errorMsg)
+			log.Print(errorMsg)
 			responseMsg.Data = []byte(errorMsg)
 		} else {
 			responseMsg.Data = jsonBA
@@ -482,27 +520,14 @@ func (ns *NatService) createNatsMessageFromRequest(endpoint *NatsEndpoint, msg *
 		userId = ""
 		messageId = uuid.New().String()
 	}
-	// Check if request data was chunked - reassemble before decompression
-	if msg.Header != nil && msg.Header.Get(nats_service_common.CHUNKED_SUBJECT) != "" {
-		chunkSubject := msg.Header.Get(nats_service_common.CHUNKED_SUBJECT)
-		chunksId := msg.Header.Get(nats_service_common.CHUNKS_ID)
-		chunksCount := msg.Header.Get(nats_service_common.CHUNKED_LENGTH)
-		logger := createLogger(messageId)
-
-		assembledData, err := ns.downloadRequestChunks(chunkSubject, messageId, chunksId, chunksCount, logger)
+	chunked := msg.Header != nil && msg.Header.Get(nats_service_common.CHUNKED_SUBJECT) != ""
+	compressed := msg.Header != nil && msg.Header.Get(nats_service_common.COMPRESSED_HEADER) == nats_service_common.GZIP_COMPRESSION_TYPE
+	if chunked || compressed {
+		data, err := ns.reassemble(msg, messageId, chunked, compressed)
 		if err != nil {
-			return nil, fmt.Errorf("failed to download request chunks: %w", err)
-		}
-		msg.Data = assembledData
-	}
-
-	if msg.Header != nil && msg.Header.Get(nats_service_common.COMPRESSED_HEADER) == nats_service_common.GZIP_COMPRESSION_TYPE {
-		bytes, err := nats_service_common.GUnzipBytes(msg.Data)
-		if err != nil {
-			log.Printf("error unzipping message: %v", err)
 			return nil, err
 		}
-		msg.Data = bytes
+		msg.Data = data
 	}
 
 	natsMessage := NatsMessage{
@@ -526,6 +551,37 @@ func (ns *NatService) createNatsMessageFromRequest(endpoint *NatsEndpoint, msg *
 	}
 
 	return &natsMessage, nil
+}
+
+// reassemble pulls a chunked request's pieces (reassemble before decompression) and un-gzips a compressed one,
+// within the request limits and a reassembly slot.
+func (ns *NatService) reassemble(msg *nats.Msg, messageId string, chunked, compressed bool) ([]byte, error) {
+	release, err := ns.acquireReassembly()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	pieces := [][]byte{msg.Data}
+	if chunked {
+		chunkSubject := msg.Header.Get(nats_service_common.CHUNKED_SUBJECT)
+		chunksId := msg.Header.Get(nats_service_common.CHUNKS_ID)
+		chunksCount := msg.Header.Get(nats_service_common.CHUNKED_LENGTH)
+		pieces, err = ns.downloadRequestChunks(chunkSubject, messageId, chunksId, chunksCount, ns.limits.maxWireBytes, createLogger(messageId))
+		if err != nil {
+			return nil, fmt.Errorf("failed to download request chunks: %w", err)
+		}
+	} else if ns.limits.maxWireBytes > 0 && len(msg.Data) > ns.limits.maxWireBytes {
+		return nil, fmt.Errorf("%w: %d bytes", ErrRequestTooLarge, len(msg.Data))
+	}
+	if !compressed {
+		return join(pieces), nil
+	}
+	data, err := gunzipLimited(pieces, ns.limits.maxDecompressedBytes)
+	if err != nil {
+		log.Printf("error unzipping message: %v", err)
+		return nil, err
+	}
+	return data, nil
 }
 
 func createLogger(messageId string) *log.Logger {
@@ -590,7 +646,7 @@ func (ns *NatService) respondToRequest(req *nats.Msg, responseMsg *nats.Msg) err
 
 	chunksId := uuid.New().String()
 	responseMsg.Header.Set(nats_service_common.CHUNKS_ID, chunksId)
-	ns.chunkCache.Set(chunksId, chunkedData, time.Minute*3)
+	ns.chunkCache.set(chunksId, chunkedData, int64(cap(responseMsg.Data))) // the pieces keep the whole buffer reachable
 	responseMsg.Data = []byte("")
 	return req.RespondMsg(responseMsg)
 }
