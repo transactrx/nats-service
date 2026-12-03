@@ -1,0 +1,4 @@
+_discovery.all queue=- conn=compat-new-zero
+compat.api.> queue=compatq conn=compat-new-zero
+compat.api._stats queue=- conn=compat-new-zero
+compat.api_.chunked_<uuid> queue=- conn=compat-new-zero

@@ -40,6 +40,8 @@ type NatService struct {
 	maxRespSizeToCompress       int
 	maxRespSizeToChunk          int
 	debug                       bool
+	streams                     *streamManager  // nil unless EnableStreaming was called
+	requestLimits               *requestLimiter // nil unless SetRequestLimits enabled limits (request-limits.go)
 }
 
 type NatsMessage struct {
@@ -291,7 +293,7 @@ func (ns *NatService) AddEndpointWithDocs(endpoints []EndpointRegistration) erro
 
 func (ns *NatService) Start() error {
 
-	if len(ns.endPoints) == 0 {
+	if len(ns.endPoints) == 0 && !ns.hasStreamEndpoints() {
 		return fmt.Errorf("no endpoints configured")
 	}
 
@@ -322,7 +324,11 @@ func (ns *NatService) Start() error {
 				return
 			}
 			if match {
-				go ns.handleEndpointCall(endPoint, msg)
+				if ns.requestLimits == nil {
+					go ns.handleEndpointCall(endPoint, msg)
+				} else {
+					ns.requestLimits.dispatch(ns, endPoint, msg)
+				}
 				return
 			}
 		}
@@ -341,6 +347,13 @@ func (ns *NatService) Start() error {
 		return err
 	}
 
+	// Opt-in streaming: subscribes only when stream endpoints were registered.
+	if ns.hasStreamEndpoints() {
+		if err := ns.streams.start(); err != nil {
+			return err
+		}
+	}
+
 	// Register discovery endpoint (non-blocking, graceful degradation on failure)
 	ns.registerDiscoveryEndpoint()
 
@@ -351,10 +364,20 @@ func (ns *NatService) Start() error {
 }
 
 func (ns *NatService) handleEndpointCall(endPoint *NatsEndpoint, msg *nats.Msg) {
+	ns.handleEndpointCallWith(endPoint, msg, ns.createNatsMessageFromRequest)
+}
+
+// handleEndpointCallWith is the request/reply flow with the request parsed by parse: createNatsMessageFromRequest
+// (always, unless request limits are set) or createLimitedNatsMessage, which answers its own refusals.
+func (ns *NatService) handleEndpointCallWith(endPoint *NatsEndpoint, msg *nats.Msg,
+	parse func(*NatsEndpoint, *nats.Msg) (*NatsMessage, error)) {
 
 	startTime := time.Now().UnixMicro()
 	responseMsg := nats.Msg{}
-	natsMessage, requestErr := ns.createNatsMessageFromRequest(endPoint, msg)
+	natsMessage, requestErr := parse(endPoint, msg)
+	if errors.Is(requestErr, errAnswered) {
+		return
+	}
 	if requestErr != nil {
 		natError := NewValidationError("error parsing request", 400, requestErr)
 		responseMsg.Header = nats.Header{}
@@ -568,6 +591,11 @@ func handleEndpointInternalException(msg *nats.Msg, err error) {
 }
 
 func (ns *NatService) Shutdown() error {
+	// Opt-in streaming: stop accepting and abort active transfers.
+	if ns.streams != nil {
+		ns.streams.shutdown()
+	}
+
 	// Drain discovery subscription first (non-blocking if not registered)
 	ns.drainDiscoverySubscription()
 
