@@ -49,6 +49,9 @@ All checks run before the allocation they protect. The handler is not called for
 
 1. **Admission** (`MaxInFlight`): decided in the subscription callback, before a goroutine is started for the
    request.
+   - First, with `MaxWireBytes` set, a single message already over it is refused inline (`request-too-large`, 413).
+     It never takes a slot or waits, so a waiting request holds at most `MaxWireBytes` of data. A chunked request's
+     first message carries only metadata.
    - If a slot is free, the request gets one and a goroutine. It keeps the slot until its reply has been sent.
    - If no slot is free, the request becomes one of at most `MaxWaiting` waiting goroutines for up to
      `AdmissionWait`; otherwise it is refused inline (`overloaded`, 503).
@@ -104,7 +107,8 @@ request, an estimate of the library's peak is:
   is detected.
 
 So roughly max(2 × `MaxWireBytes`, `MaxWireBytes` + 2 × `MaxBodyBytes`) per admitted request, times `MaxInFlight`.
-Each waiting request adds its received message (≤ `max_payload`) and a goroutine stack.
+Each waiting request adds its received message (at most `MaxWireBytes`, or `max_payload` without it) and a goroutine
+stack.
 
 Not covered by these limits, and unchanged:
 - the handler's own allocations and the reply;
@@ -142,6 +146,7 @@ tests and the probed behaviours; other consumers were not tested.
   identical in every cell.
 - **Opt-in tests** (`request_limits_test.go`, `request_limits_internal_test.go`):
   - every refusal reason, with the handler call count checked;
+  - an oversized message refused at once for its size while every slot is taken;
   - a 64 MiB gzip bomb refused while the whole test process allocated 2.1 MiB;
   - a chunked bomb refused after 9 pieces of 8 KiB;
   - invalid and oversized piece counts refused with no piece fetched;

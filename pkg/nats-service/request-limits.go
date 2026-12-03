@@ -41,7 +41,8 @@ type RequestLimits struct {
 	// is started for the request.
 	MaxInFlight int
 	// MaxWaiting is the number of requests that may wait for a slot when all MaxInFlight slots are taken; each
-	// waiting request has one goroutine. 0 means no waiting: a request that finds no free slot is refused at once.
+	// waiting request has one goroutine and holds its received message (with MaxWireBytes set, a single message over
+	// it is refused before it may wait). 0 means no waiting: a request that finds no free slot is refused at once.
 	// It needs MaxInFlight > 0.
 	MaxWaiting int
 	// AdmissionWait is how long a waiting request waits for a slot before it is refused. It must be > 0 when
@@ -128,6 +129,13 @@ var errAnswered = errors.New("request refused before the handler")
 // subscription's delivery goroutine: admission is decided here, before any per-request goroutine exists, so at most
 // MaxInFlight + MaxWaiting request goroutines run at once. A refusal from here is sent inline.
 func (rl *requestLimiter) dispatch(ns *NatService, ep *NatsEndpoint, msg *nats.Msg) {
+	// A single message already over MaxWireBytes is refused here, inline, so it never takes a slot or waits: waiting
+	// requests then hold at most MaxWireBytes each (a chunked request's first message carries only metadata).
+	if rl.l.MaxWireBytes > 0 && int64(len(msg.Data)) > rl.l.MaxWireBytes &&
+		(msg.Header == nil || msg.Header.Get(nats_service_common.CHUNKED_SUBJECT) == "") {
+		ns.refuse(ep, msg, 413, RefusalWireTooLarge, fmt.Sprintf("request exceeds the limit of %d bytes", rl.l.MaxWireBytes), nil)
+		return
+	}
 	if rl.slots == nil {
 		go ns.handleEndpointCallWith(ep, msg, ns.createLimitedNatsMessage)
 		return

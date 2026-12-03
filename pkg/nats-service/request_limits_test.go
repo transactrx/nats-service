@@ -167,6 +167,7 @@ func TestRequestLimitsSizeRefusalsNeverCallTheHandler(t *testing.T) {
 	}
 
 	refusal(t, "plain over the wire limit", ask(&nats.Msg{Subject: echo, Data: make([]byte, 64<<10+1)}), 413, nats_service.RefusalWireTooLarge)
+	refusal(t, "plain over the wire limit with a message id", ask(&nats.Msg{Subject: echo, Header: nats.Header{"_Message_Id": {"m1"}}, Data: make([]byte, 64<<10+1)}), 413, nats_service.RefusalWireTooLarge)
 
 	bomb := gzipped(make([]byte, 64<<20)) // 64 MiB of zeros, about 64 KiB compressed: within the wire limit
 	if len(bomb) > 64<<10 {
@@ -352,5 +353,33 @@ func TestRequestLimitsZeroValueIsLegacy(t *testing.T) {
 	r, err := f.nc.RequestMsg(&nats.Msg{Subject: f.base + ".echo", Data: make([]byte, 512<<10)}, 10*time.Second)
 	if err != nil || r.Header.Get(nats_service.RefusedHeader) != "" || f.calls.Load() != 1 {
 		t.Fatalf("zero limits: %v %v calls %d", err, r, f.calls.Load())
+	}
+}
+
+// TestRequestLimitsOversizeIsRefusedBeforeAdmission: with every slot taken, a single message over MaxWireBytes is
+// refused for its size at once (it never waits holding its data), while a small one waits for admission.
+func TestRequestLimitsOversizeIsRefusedBeforeAdmission(t *testing.T) {
+	f := startLimited(t, &nats_service.RequestLimits{MaxWireBytes: 1024, MaxInFlight: 1, MaxWaiting: 4, AdmissionWait: 300 * time.Millisecond})
+	_ = f.nc.PublishRequest(f.base+".slow", nats.NewInbox(), nil)
+	deadline := time.Now().Add(5 * time.Second)
+	for f.calls.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := time.Now()
+	r, err := f.nc.RequestMsg(&nats.Msg{Subject: f.base + ".echo", Data: make([]byte, 2048)}, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refusal(t, "oversized message with the slot busy", r, 413, nats_service.RefusalWireTooLarge)
+	if d := time.Since(start); d > 200*time.Millisecond {
+		t.Errorf("oversized message waited %v before its refusal", d)
+	}
+	r, err = f.nc.RequestMsg(&nats.Msg{Subject: f.base + ".echo", Data: make([]byte, 16)}, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refusal(t, "small message with the slot busy", r, 503, nats_service.RefusalAdmissionTimeout)
+	if n := f.calls.Load(); n != 1 {
+		t.Fatalf("handler called %d times", n)
 	}
 }
