@@ -51,13 +51,21 @@ cd cmd/requester-example && NATS_URL=nats://localhost:4222 go run main.go
 - `chunks-handling.go`: Automatic chunking for large messages
 - `error-types.go`: Typed error responses with status codes
 - `endpoint-stats.go`: Endpoint performance tracking
+- `stream.go`: Opt-in streaming endpoints (`EnableStreaming`, `AddStreamEndpoint`); inactive unless enabled
 
 **pkg/nats-service-client** - Client library
 - `nats-service-client.go`: Client implementation with automatic decompression/dechunking
 - `header.go`: Header management utilities
+- `stream.go`: `Upload` / `Download` for stream endpoints
 
 **pkg/nats-service-common** - Shared utilities
 - `common.go`: Compression, chunking utilities, and header constants
+- `stream.go`: Streaming protocol v1 header names, subjects and errors
+
+**internal/streamwire** - Frame engine shared by the streaming service and client (credit flow control, SHA-256, heartbeats, aborts)
+
+**Streaming** (opt-in, see `docs/streaming.md`): never change legacy request/reply behaviour for it. Validate with
+`go test -race ./...` and `test/streamcompat/run.sh` (old/new client and server matrix) against a local NATS.
 
 ### Message Flow
 

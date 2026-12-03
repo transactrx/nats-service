@@ -1,0 +1,36 @@
+{
+  "aggregateMiBps": 1149.1766525236014,
+  "bytesPerTransfer": 67108864,
+  "elapsedSeconds": 0.89107275,
+  "failed": 0,
+  "failures": {},
+  "legacyBaseline": {
+    "failures": 0,
+    "maxMs": 3.429,
+    "p50Ms": 0.919,
+    "p99Ms": 2.682,
+    "requests": 249
+  },
+  "legacyDuringStreams": {
+    "failures": 0,
+    "maxMs": 30.125,
+    "p50Ms": 10.206,
+    "p99Ms": 28.558,
+    "requests": 43
+  },
+  "serviceMemory": {
+    "activeTransfersAtHeapPeak": 16,
+    "activeTransfersMax": 16,
+    "baselineHeapInuseMiB": 1.6171875,
+    "baselineSysMiB": 13.080329895019531,
+    "peakGoroutines": 64,
+    "peakHeapAllocMiB": 30.63238525390625,
+    "peakHeapInuseMiB": 32.0390625,
+    "peakSysMiB": 47.396751403808594,
+    "samples": 589
+  },
+  "serviceRssPeakMiB": 47,
+  "totalGiB": 1,
+  "transfers": 16,
+  "verifiedOK": 16
+}
