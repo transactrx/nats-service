@@ -11,6 +11,7 @@ A Go framework for building microservices with NATS messaging. It provides reque
 - **Path Parameters**: Support for dynamic routes like `users.:userId`
 - **Endpoint Discovery**: Automatic service discovery with documentation
 - **Wildcards**: NATS wildcard subjects (`*` and `>`) supported
+- **Opt-in streaming**: upload and download files of any size with bounded memory, flow control and SHA-256 verification (`EnableStreaming`, `AddStreamEndpoint`, `Client.Upload`, `Client.Download`); off unless enabled. See [docs/streaming.md](docs/streaming.md)
 
 ## Installation
 
