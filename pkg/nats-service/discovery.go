@@ -136,7 +136,12 @@ func (ns *NatService) handleDiscoveryRequest(msg *nats.Msg) {
 		ApiDocsSubject: ns.basePath + "." + ApiDocsSubjectSuffix,
 	}
 
-	jsonData, err := json.Marshal(response)
+	var payload any = response
+	if ns.hasStreamEndpoints() {
+		payload = ServiceInfoWithCapabilities{ServiceInfo: response, Capabilities: []string{StreamCapabilityV1}}
+	}
+
+	jsonData, err := json.Marshal(payload)
 	if err != nil {
 		log.Printf("Error marshaling discovery response: %v", err)
 		return
@@ -169,7 +174,12 @@ func (ns *NatService) handleApiDocsRequest(msg *NatsMessage) *NatsServiceError {
 		Endpoints:     ns.buildEndpointDocs(),
 	}
 
-	jsonData, err := json.Marshal(response)
+	var payload any = response
+	if ns.hasStreamEndpoints() {
+		payload = ApiDocsWithStreams{ApiDocsResponse: response, Streams: ns.streams.docs()}
+	}
+
+	jsonData, err := json.Marshal(payload)
 	if err != nil {
 		msg.Logger.Printf("Error marshaling API docs response: %v", err)
 		svcErr := NewServerError("failed to generate API documentation", 5001, err)
@@ -353,7 +363,14 @@ func (ns *NatService) handleStatsRequest(msg *nats.Msg) {
 		Endpoints:     endpointStats,
 	}
 
-	jsonData, err := json.Marshal(response)
+	var payload any = response
+	if ns.hasStreamEndpoints() {
+		streamEndpoints, streamCounters := ns.streams.statsSnapshots()
+		response.Endpoints = append(response.Endpoints, streamEndpoints...)
+		payload = InstanceStatsWithStreams{InstanceStatsResponse: response, Streams: streamCounters}
+	}
+
+	jsonData, err := json.Marshal(payload)
 	if err != nil {
 		log.Printf("Error marshaling stats response: %v", err)
 		return

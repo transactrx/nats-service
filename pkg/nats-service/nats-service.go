@@ -40,6 +40,7 @@ type NatService struct {
 	maxRespSizeToCompress       int
 	maxRespSizeToChunk          int
 	debug                       bool
+	streams                     *streamManager  // nil unless EnableStreaming was called
 	requestLimits               *requestLimiter // nil unless SetRequestLimits enabled limits (request-limits.go)
 }
 
@@ -292,7 +293,7 @@ func (ns *NatService) AddEndpointWithDocs(endpoints []EndpointRegistration) erro
 
 func (ns *NatService) Start() error {
 
-	if len(ns.endPoints) == 0 {
+	if len(ns.endPoints) == 0 && !ns.hasStreamEndpoints() {
 		return fmt.Errorf("no endpoints configured")
 	}
 
@@ -344,6 +345,13 @@ func (ns *NatService) Start() error {
 	err = ns.startChunkResponder()
 	if err != nil {
 		return err
+	}
+
+	// Opt-in streaming: subscribes only when stream endpoints were registered.
+	if ns.hasStreamEndpoints() {
+		if err := ns.streams.start(); err != nil {
+			return err
+		}
 	}
 
 	// Register discovery endpoint (non-blocking, graceful degradation on failure)
@@ -583,6 +591,11 @@ func handleEndpointInternalException(msg *nats.Msg, err error) {
 }
 
 func (ns *NatService) Shutdown() error {
+	// Opt-in streaming: stop accepting and abort active transfers.
+	if ns.streams != nil {
+		ns.streams.shutdown()
+	}
+
 	// Drain discovery subscription first (non-blocking if not registered)
 	ns.drainDiscoverySubscription()
 
