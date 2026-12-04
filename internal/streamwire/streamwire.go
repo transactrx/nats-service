@@ -104,6 +104,7 @@ type frame struct {
 	final bool
 	bytes int64
 	sha   string
+	meta  nats.Header // final frame: application headers (final metadata), if any
 }
 
 // Transfer is one side of one transfer. Deliver must be called with every
@@ -128,12 +129,13 @@ type Transfer struct {
 	stopHB    chan struct{}
 
 	// sender
-	acked  int64
-	sent   int64
-	buf    []byte
-	shash  hash.Hash
-	sbytes int64
-	closed bool
+	acked     int64
+	sent      int64
+	buf       []byte
+	shash     hash.Hash
+	sbytes    int64
+	closed    bool
+	finalMeta nats.Header // sent with the final frame (SetFinalMetadata)
 
 	// receiver
 	data     chan frame
@@ -146,6 +148,7 @@ type Transfer struct {
 	eof      bool
 	rhash    hash.Hash
 	rbytes   int64
+	gotMeta  nats.Header // final metadata, set only once the stream verified
 
 	lastRecv atomic.Int64
 	lastSent atomic.Int64
@@ -232,6 +235,23 @@ func (t *Transfer) SHA256() string {
 		return hex.EncodeToString(t.shash.Sum(nil))
 	}
 	return hex.EncodeToString(t.rhash.Sum(nil))
+}
+
+// FinalMetadata returns the application headers of the final frame once the stream verified (receiver), or nil.
+func (t *Transfer) FinalMetadata() nats.Header { t.mu.Lock(); defer t.mu.Unlock(); return t.gotMeta }
+
+// SetFinalMetadata sets application headers for the final frame (sender). Only names accepted by
+// common.FinalMetadataHeader are sent; the caller checks common.MaxFinalMetadataBytes. Call before CloseWrite.
+func (t *Transfer) SetFinalMetadata(h nats.Header) {
+	m := nats.Header{}
+	for k, v := range h {
+		if common.FinalMetadataHeader(k) && len(v) > 0 {
+			m[k] = append([]string(nil), v...)
+		}
+	}
+	t.mu.Lock()
+	t.finalMeta = m
+	t.mu.Unlock()
 }
 
 // EOF reports whether a receiver read and verified the whole stream.
@@ -506,6 +526,14 @@ func (t *Transfer) onData(m *nats.Msg) {
 			return
 		}
 		f.bytes, f.sha = b, sha
+		for k, v := range m.Header {
+			if common.FinalMetadataHeader(k) {
+				if f.meta == nil {
+					f.meta = nats.Header{}
+				}
+				f.meta[k] = append([]string(nil), v...)
+			}
+		}
 	}
 	t.mu.Lock()
 	switch {
@@ -605,6 +633,9 @@ func (t *Transfer) sendData(final bool) error {
 	h := nats.Header{}
 	h.Set(common.STREAM_SEQ, strconv.FormatInt(t.sent, 10))
 	if final {
+		for k, v := range t.finalMeta {
+			h[k] = v
+		}
 		h.Set(common.STREAM_EOF, "true")
 		h.Set(common.STREAM_BYTES, strconv.FormatInt(t.sbytes, 10))
 		h.Set(common.STREAM_SHA256, hex.EncodeToString(t.shash.Sum(nil)))
@@ -730,6 +761,7 @@ func (t *Transfer) chunkConsumed() error {
 	t.consumed = f.seq
 	if f.final {
 		t.eof = true
+		t.gotMeta = f.meta
 	}
 	t.mu.Unlock()
 	t.sendAck(f.seq)

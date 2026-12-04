@@ -27,7 +27,34 @@ const (
 	STREAM_BYTES      = "_Stream_Bytes"      // total payload bytes of the stream
 	STREAM_SHA256     = "_Stream_Sha256"     // lowercase hex SHA-256 of the stream
 	STREAM_SIZE       = "_Stream_Size"       // announced total size (optional)
+
+	// STREAM_FINAL_METADATA negotiates the opt-in final-metadata extension of protocol v1 (download only): "1" on
+	// the open asks for it, "1" on the accept agrees. When agreed, the final data frame may carry application
+	// headers (the stream's final metadata, for example a checksum the sender computed while sending), delivered to
+	// the receiver after the whole stream verified. Without both, nothing changes on the wire.
+	STREAM_FINAL_METADATA = "_Stream_Final_Metadata"
 )
+
+// MaxFinalMetadataBytes bounds the application headers of a final frame (names, values and separators). They share
+// the frame's header headroom with the protocol headers.
+const MaxFinalMetadataBytes = 4096
+
+// FinalMetadataHeader reports whether name may travel as final metadata: application headers only, never the
+// protocol's own ("_"-prefixed) headers or "status".
+func FinalMetadataHeader(name string) bool {
+	return name != "" && !strings.HasPrefix(name, "_") && !strings.EqualFold(name, "status")
+}
+
+// FinalMetadataSize is the size MaxFinalMetadataBytes limits: each header line as "name: value\r\n".
+func FinalMetadataSize(h map[string][]string) int {
+	n := 0
+	for k, vs := range h {
+		for _, v := range vs {
+			n += len(k) + len(v) + 4
+		}
+	}
+	return n
+}
 
 // Stream operations (values of STREAM_OP).
 const (
