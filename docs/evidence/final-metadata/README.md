@@ -5,7 +5,9 @@ v2.9.19 on 127.0.0.1 (macOS, Go as installed); CI runs the same suite on Linux o
 
 ## Library suite (`go test -mod=vendor -race -count=1 ./...`)
 
-- 58 top-level tests and 12 subtests passed, 0 failed, 0 skipped, 0 data races (the v1.5.0 suite unchanged plus 5 new: TestStreamFinalMetadata, TestStreamFinalMetadataUploadRefused, TestStreamFinalMetadataWire, TestStreamFinalMetadataNeedsVerifiedStream, TestStreamFinalMetadataDiscovery).
+- 58 top-level tests and 12 subtests passed, 0 failed, 0 skipped, 0 data races: the v1.5.0 suite plus 5 new tests (TestStreamFinalMetadata, TestStreamFinalMetadataUploadRefused, TestStreamFinalMetadataWire, TestStreamFinalMetadataNeedsVerifiedStream, TestStreamFinalMetadataDiscovery).
+- One existing test changed, not its assertions: TestStreamDiscoveryAndStats read `_stats` right after a download returned, but the service records a transfer only when the final ack arrives (rule 7). It failed once on CI (run 47345522753, `Success:0`) and now waits up to 5 s for the recorded success; 20/20 local runs with `-race` and the next CI run passed.
+- CI on Linux (GitHub Actions `Go`, docker compose with nats-server): run 47346096903 on `b453354`, both packages `ok`.
 - `go build -mod=vendor ./...`: exit 0. `go vet -mod=vendor ./...`: the single pre-existing finding in `cmd/nats-service-example/main.go:39` (unbuffered os.Signal channel), unchanged since v1.4.47.
 
 ## Legacy behaviour (request/reply, chunking, discovery) — unchanged
