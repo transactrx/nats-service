@@ -554,15 +554,26 @@ func TestStreamDiscoveryAndStats(t *testing.T) {
 	if _, svcErr, err := cl.Download(context.Background(), found[1].OpenSubject, nil, io.Discard, nil); err != nil || svcErr != nil {
 		t.Fatal(err, svcErr)
 	}
-	stats := instanceStats(t, nc, base)
-	if len(stats) != 1 {
-		t.Fatalf("stats instances: %d", len(stats))
-	}
+	// The client completes when the final frame verifies; the service records the transfer once it receives the
+	// final ack (docs/streaming.md, rule 7), so its stats can lag the client's return briefly.
+	var stats []nats_service.InstanceStatsWithStreams
 	var epStat *nats_service.EndpointStatsSnapshot
-	for i := range stats[0].Endpoints {
-		if stats[0].Endpoints[i].Subject == found[1].OpenSubject {
-			epStat = &stats[0].Endpoints[i]
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		stats = instanceStats(t, nc, base)
+		if len(stats) != 1 {
+			t.Fatalf("stats instances: %d", len(stats))
 		}
+		epStat = nil
+		for i := range stats[0].Endpoints {
+			if stats[0].Endpoints[i].Subject == found[1].OpenSubject {
+				epStat = &stats[0].Endpoints[i]
+			}
+		}
+		if (epStat != nil && epStat.Success == 1) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if epStat == nil || epStat.Success != 1 {
 		t.Fatalf("stream endpoint missing from stats endpoints: %+v", stats[0].Endpoints)
