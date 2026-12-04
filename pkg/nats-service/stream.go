@@ -26,6 +26,10 @@ import (
 // StreamCapabilityV1 is advertised in discovery by services with stream endpoints.
 const StreamCapabilityV1 = "stream/1"
 
+// StreamCapabilityFinalMetadata is added to the discovery capabilities of a service with at least one download
+// endpoint that offers final metadata (StreamEndpoint.FinalMetadata).
+const StreamCapabilityFinalMetadata = "stream/1/final-metadata"
+
 // StreamProtocolV1 names the wire protocol in stream endpoint documentation.
 const StreamProtocolV1 = "nats-service-stream/1"
 
@@ -104,8 +108,13 @@ type StreamEndpoint struct {
 	Response    *ResponseDoc
 	// MaxBytes rejects uploads larger than this many bytes with 413 (0 = no limit).
 	MaxBytes int64
-	Upload   UploadHandlerFunc
-	Download DownloadHandlerFunc
+	// FinalMetadata (download endpoints only) offers the opt-in final-metadata extension: when the client asks for
+	// it (StreamOptions.FinalMetadata), the accept says so and the headers the handler puts in
+	// StreamRequest.FinalHeader travel with the final data frame, after every byte; the client gets them only once
+	// the whole stream verified. A client that does not ask sees exactly the protocol v1 it saw before.
+	FinalMetadata bool
+	Upload        UploadHandlerFunc
+	Download      DownloadHandlerFunc
 }
 
 // StreamRequest is the context handed to a stream handler. Its fields mirror
@@ -127,9 +136,19 @@ type StreamRequest struct {
 	ResponseBody []byte
 	// ResponseSize is the download size to announce to the client, or -1.
 	ResponseSize int64
+	// FinalHeader is sent with a download's final frame when FinalMetadataAgreed (at most
+	// common.MaxFinalMetadataBytes of application headers; a larger set aborts the transfer with 500). It is
+	// ignored otherwise. The handler sets it before returning nil.
+	FinalHeader nats.Header
 
-	ctx context.Context
+	finalAgreed bool
+	ctx         context.Context
 }
+
+// FinalMetadataAgreed reports whether this download sends final metadata: its endpoint offers it and the client
+// asked. A handler that cannot deliver a value otherwise (for example a checksum known only after the last byte) can
+// say so in its response headers when this is false.
+func (r *StreamRequest) FinalMetadataAgreed() bool { return r.finalAgreed }
 
 // Context is cancelled when the client cancels, the transfer times out or
 // fails, or the service shuts down.
@@ -148,6 +167,8 @@ type StreamEndpointDoc struct {
 	ChunkSize              int          `json:"chunkSize"`
 	Window                 int          `json:"window"`
 	MaxConcurrentTransfers int          `json:"maxConcurrentTransfers"`
+	// FinalMetadata is true for a download endpoint that offers final metadata (omitted otherwise).
+	FinalMetadata bool `json:"finalMetadata,omitempty"`
 }
 
 // ServiceInfoWithCapabilities is the discovery reply of a service with stream
@@ -274,6 +295,9 @@ func (ns *NatService) AddStreamEndpoint(ep StreamEndpoint) error {
 	if ep.MaxBytes < 0 {
 		return fmt.Errorf("stream endpoint %q has a negative MaxBytes: %w", ep.Path, ConfigError)
 	}
+	if ep.FinalMetadata && ep.Download == nil {
+		return fmt.Errorf("stream endpoint %q: FinalMetadata applies to download endpoints only (an upload's result already follows the stream): %w", ep.Path, ConfigError)
+	}
 	if _, dup := ns.streams.byPath[ep.Path]; dup {
 		return fmt.Errorf("stream endpoint already in use: %w", ConfigError)
 	}
@@ -321,6 +345,19 @@ func (ns *NatService) ActiveStreamTransfers() int {
 	ns.streams.mu.Lock()
 	defer ns.streams.mu.Unlock()
 	return ns.streams.active
+}
+
+// hasFinalMetadataEndpoints reports whether a download endpoint offers final metadata.
+func (ns *NatService) hasFinalMetadataEndpoints() bool {
+	if ns.streams == nil {
+		return false
+	}
+	for _, ep := range ns.streams.endpoints {
+		if ep.FinalMetadata && ep.direction == common.STREAM_DOWNLOAD {
+			return true
+		}
+	}
+	return false
 }
 
 func (ns *NatService) hasStreamEndpoints() bool {
@@ -523,6 +560,7 @@ func (sm *streamManager) handleOpen(m *nats.Msg) {
 	}
 	st := &serverTransfer{
 		sm: sm, ep: ep, open: m, messageID: messageID, userID: userID, declared: declared,
+		finalAgreed: ep.direction == common.STREAM_DOWNLOAD && ep.FinalMetadata && m.Header.Get(common.STREAM_FINAL_METADATA) == "1",
 		t: streamwire.New(streamwire.Options{
 			Conn: sm.nc, Role: role, ID: id, Peer: peer, ChunkSize: chunk, Window: window,
 			Idle: sm.cfg.IdleTimeout, Heartbeat: sm.cfg.HeartbeatInterval, MessageID: messageID,
@@ -560,6 +598,8 @@ type serverTransfer struct {
 	declared  int64
 	window    int
 	chunk     int
+	// finalAgreed: a download whose endpoint offers final metadata and whose client asked for it
+	finalAgreed bool
 
 	commitOnce sync.Once
 	committed  atomic.Bool
@@ -579,6 +619,9 @@ func (st *serverTransfer) commit(req *StreamRequest) {
 			}
 			if req.ResponseSize >= 0 {
 				h.Set(common.STREAM_SIZE, strconv.FormatInt(req.ResponseSize, 10))
+			}
+			if st.finalAgreed {
+				h.Set(common.STREAM_FINAL_METADATA, "1")
 			}
 		}
 		if h.Get(common.STATUS) == "" {
@@ -708,6 +751,7 @@ func (st *serverTransfer) run() {
 		Body: st.open.Data, Header: st.open.Header, Path: st.open.Subject,
 		MessageId: st.messageID, UserId: st.userID, Logger: createLogger(st.messageID),
 		DeclaredSize: st.declared, ResponseHeader: nats.Header{}, ResponseSize: -1, ctx: ctx,
+		finalAgreed: st.finalAgreed,
 	}
 	if st.ep.direction == common.STREAM_UPLOAD {
 		status = st.runUpload(req)
@@ -797,6 +841,15 @@ func (st *serverTransfer) runDownload(req *StreamRequest) int {
 		st.t.AbortWithBody(svcErr.Status, body, &streamwire.StatusError{Status: svcErr.Status, Message: svcErr.ErrorMessage})
 		return svcErr.Status
 	}
+	if st.finalAgreed && len(req.FinalHeader) > 0 {
+		if n := common.FinalMetadataSize(req.FinalHeader); n > common.MaxFinalMetadataBytes {
+			e := streamError(500, fmt.Sprintf("final metadata of %d bytes exceeds %d", n, common.MaxFinalMetadataBytes), "")
+			body, _ := json.Marshal(e)
+			st.t.AbortWithBody(500, body, &streamwire.StatusError{Status: 500, Message: e.ErrorMessage})
+			return 500
+		}
+		st.t.SetFinalMetadata(req.FinalHeader)
+	}
 	if err := st.t.CloseWrite(); err != nil {
 		return st.statusOf(err)
 	}
@@ -816,6 +869,7 @@ func (sm *streamManager) docs() []StreamEndpointDoc {
 			Path: ep.Path, OpenSubject: ep.openSubject, Direction: ep.direction, Protocol: StreamProtocolV1,
 			Description: ep.Description, Headers: ep.Headers, Response: ep.Response, MaxBytes: ep.MaxBytes,
 			ChunkSize: sm.cfg.ChunkSize, Window: sm.cfg.Window, MaxConcurrentTransfers: sm.cfg.MaxConcurrentTransfers,
+			FinalMetadata: ep.FinalMetadata && ep.direction == common.STREAM_DOWNLOAD,
 		})
 	}
 	return docs

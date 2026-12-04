@@ -138,7 +138,11 @@ func (ns *NatService) handleDiscoveryRequest(msg *nats.Msg) {
 
 	var payload any = response
 	if ns.hasStreamEndpoints() {
-		payload = ServiceInfoWithCapabilities{ServiceInfo: response, Capabilities: []string{StreamCapabilityV1}}
+		caps := []string{StreamCapabilityV1}
+		if ns.hasFinalMetadataEndpoints() {
+			caps = append(caps, StreamCapabilityFinalMetadata)
+		}
+		payload = ServiceInfoWithCapabilities{ServiceInfo: response, Capabilities: caps}
 	}
 
 	jsonData, err := json.Marshal(payload)

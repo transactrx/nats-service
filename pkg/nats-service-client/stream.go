@@ -50,6 +50,11 @@ type StreamOptions struct {
 	IdleTimeout time.Duration
 	// HeartbeatInterval is how often an idle client sends a keepalive. Default 5s.
 	HeartbeatInterval time.Duration
+	// FinalMetadata (Download only) asks the endpoint for final metadata, the opt-in extension of protocol v1:
+	// application headers the service sends after the last byte (for example a checksum it computed while sending).
+	// StreamResult.FinalMetadata reports whether the service agreed; a service or endpoint without the extension
+	// streams exactly as before and delivers none. Default false: the open is unchanged.
+	FinalMetadata bool
 }
 
 func (o *StreamOptions) withDefaults() StreamOptions {
@@ -93,6 +98,13 @@ type StreamResult struct {
 	SHA256    string // lowercase hex SHA-256 of the transferred bytes
 	Size      int64  // download: size announced by the service, -1 if none
 	MessageId string
+	// FinalMetadata (download) is true when the client asked for final metadata and the service agreed on its
+	// accept. False means none was delivered: not asked, or the service, its library version or the endpoint does
+	// not offer it. A caller that needs a value only final metadata carries must treat false as "not delivered".
+	FinalMetadata bool
+	// Trailer holds the final metadata when FinalMetadata is true (possibly empty). It is set only after every byte
+	// arrived and the stream's byte count and SHA-256 verified; nil otherwise.
+	Trailer Header
 }
 
 // Upload streams body to a stream upload endpoint. subject is the endpoint's
@@ -191,6 +203,9 @@ func (cl *Client) Download(ctx context.Context, subject string, header Header, w
 	open := cl.streamOpenMsg(subject, header, inbox, common.STREAM_DOWNLOAD, o)
 	open.Header.Set(common.STREAM_WINDOW, strconv.Itoa(o.Window))
 	open.Header.Set(common.STREAM_CHUNK_SIZE, strconv.Itoa(o.MaxChunkSize))
+	if o.FinalMetadata {
+		open.Header.Set(common.STREAM_FINAL_METADATA, "1")
+	}
 	accept, svcErr, err := cl.openStream(ctx, open, o)
 	if err != nil || svcErr != nil {
 		return nil, svcErr, err
@@ -206,6 +221,7 @@ func (cl *Client) Download(ctx context.Context, subject string, header Header, w
 	if v := accept.Header.Get(common.STREAM_SIZE); v != "" {
 		result.Size, _ = strconv.ParseInt(v, 10, 64)
 	}
+	result.FinalMetadata = o.FinalMetadata && accept.Header.Get(common.STREAM_FINAL_METADATA) == "1"
 
 	_, drainErr := t.Drain(w)
 	if drainErr != nil {
@@ -218,6 +234,9 @@ func (cl *Client) Download(ctx context.Context, subject string, header Header, w
 	}
 	t.Complete()
 	result.Bytes, result.SHA256 = t.Bytes(), t.SHA256()
+	if result.FinalMetadata {
+		result.Trailer = streamHeader(t.FinalMetadata())
+	}
 	if result.Size >= 0 && result.Size != result.Bytes {
 		return result, nil, fmt.Errorf("%w: service announced %d bytes and sent %d", common.ErrStreamIncomplete, result.Size, result.Bytes)
 	}

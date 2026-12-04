@@ -13,6 +13,7 @@ Design rationale: [streaming-design.md](streaming-design.md).
 - [Discovery, documentation and statistics](#discovery-documentation-and-statistics)
 - [Failure semantics](#failure-semantics)
 - [Resource bounds and tuning](#resource-bounds-and-tuning)
+- [Final metadata (opt-in)](#final-metadata-opt-in): values a download learns only after its last byte, such as a checksum
 - [Protocol specification](#protocol-specification) (for other implementations, such as the Java client)
 - [Compatibility evidence](#compatibility-evidence)
 - [Streaming correctness and memory results](#streaming-correctness-and-memory-results)
@@ -137,7 +138,7 @@ endpoint is registered.
 
 | Subject | Legacy reply | Added for services with stream endpoints |
 |---|---|---|
-| `_discovery.all` | `ServiceInfo` | `"capabilities": ["stream/1"]` (type `ServiceInfoWithCapabilities`) |
+| `_discovery.all` | `ServiceInfo` | `"capabilities": ["stream/1"]` (type `ServiceInfoWithCapabilities`); `"stream/1/final-metadata"` is added only when a download endpoint offers [final metadata](#final-metadata-opt-in) |
 | `<base>._api_docs` | `ApiDocsResponse` | `"streams": [StreamEndpointDoc…]` (type `ApiDocsWithStreams`); `endpoints` still lists only request/reply endpoints |
 | `<base>._stats` | `InstanceStatsResponse` | one `endpoints` entry per stream endpoint (subject = open subject; success/failure/latency per transfer) and `"streams": [StreamStatsSnapshot…]` with active transfers, bytes, busy rejections, cancellations, idle timeouts, checksum and protocol errors |
 
@@ -207,6 +208,66 @@ queues ahead of request/reply replies on one TCP connection.
 for good does not stop the process (unlike the main connection's existing
 handler); opens then get `ErrStreamNotSupported` while request/reply continues.
 
+## Final metadata (opt-in)
+
+Some values exist only after a download's last byte: a checksum the service
+computes while reading its source, a trailer of an upstream HTTP answer. A
+download's response headers go out on the accept, before the first byte, so
+protocol v1 alone cannot carry them. Final metadata is an opt-in extension of
+protocol v1 for that case: application headers sent with the final data frame,
+after every byte.
+
+```go
+// service
+svc.AddStreamEndpoint(nats_service.StreamEndpoint{
+	Path: "files.download", FinalMetadata: true,
+	Download: func(req *nats_service.StreamRequest, w io.Writer) *nats_service.NatsServiceError {
+		h := md5.New()
+		if _, err := io.Copy(io.MultiWriter(w, h), src); err != nil { /* error */ }
+		if req.FinalMetadataAgreed() {
+			req.FinalHeader = nats.Header{}
+			req.FinalHeader.Set("MD5_HEX", hex.EncodeToString(h.Sum(nil)))
+		}
+		return nil
+	},
+})
+
+// client
+res, svcErr, err := cl.Download(ctx, subject, hdr, w, &nats_service_client.StreamOptions{FinalMetadata: true})
+if err == nil && svcErr == nil && res.FinalMetadata {
+	md5hex := res.Trailer.Get("MD5_HEX") // delivered after every byte verified
+}
+```
+
+- **Negotiated per transfer.** The client asks with `_Stream_Final_Metadata: 1`
+  on the open (`StreamOptions.FinalMetadata`). The service agrees with
+  `_Stream_Final_Metadata: 1` on the accept, only for a download endpoint
+  registered with `FinalMetadata: true`. `StreamRequest.FinalMetadataAgreed()`
+  tells the handler; `StreamResult.FinalMetadata` tells the client.
+- **Nothing changes unless both agree.** A client that does not ask, a service
+  on an earlier version, or an endpoint without the option: the open, the
+  accept and every frame are exactly protocol v1, and `StreamResult.FinalMetadata`
+  is false with a nil `Trailer`. A client that needs the value must treat false
+  as "not delivered"; the handler can say why in its response headers (it knows
+  before the first byte).
+- **Delivered only after verification.** The metadata travels as application
+  headers (no `_` prefix, not `status`) on the final data frame, next to
+  `_Stream_Eof`, `_Stream_Bytes` and `_Stream_Sha256`. The client returns it in
+  `StreamResult.Trailer` only after the byte count and SHA-256 matched; a
+  transfer that fails for any reason returns no result and no metadata.
+- **Bounded.** At most `MaxFinalMetadataBytes` (4,096) of headers; a handler
+  that sets more aborts the transfer with 500 instead of completing without it.
+  `FinalMetadata` on an upload endpoint is a configuration error (an upload's
+  result already follows the stream).
+- **Discovery:** the endpoint's `streams` entry has `"finalMetadata": true`
+  (omitted otherwise) and `_discovery.all` lists `stream/1/final-metadata`.
+
+Compatibility: [test/finalmetacompat](../test/finalmetacompat) downloads the same
+stream with every combination of a v1.5.0 or new service and a v1.5.0 client,
+a new client not asking and a new client asking. Every cell delivers the same
+verified bytes and accept headers; final metadata appears only for new-new when
+asked, and equals the MD5 of the bytes received.
+
 ## Protocol specification
 
 Version 1. All frames are NATS messages with headers; header values are
@@ -255,6 +316,7 @@ flowchart LR
 | `_Stream_Eof` | final data; result | `true` |
 | `_Stream_Bytes`, `_Stream_Sha256` | final data; result | total bytes, SHA-256 hex of the whole stream |
 | `_Stream_Size` | open (upload), accept (download) | announced size (optional) |
+| `_Stream_Final_Metadata` | open (download, optional), accept (download) | `1`: the client asks for, and the service agrees to, [final metadata](#final-metadata-opt-in) on the final data frame |
 | `status`, `_Message_Id`, `_User_Id` | as in request/reply | |
 
 Application headers (for example API keys) travel on the open request and are
