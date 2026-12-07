@@ -60,7 +60,7 @@ func (ns *NatService) cleanCacheService() {
 func (ns *NatService) handleChunkDataRequest(chunkReq *nats.Msg) {
 
 	responseMsg := nats.Msg{Header: nats.Header{}}
-	chunksId, chunkIndex, logger, err := ns.validateAndGetChunkRequestInfo(chunkReq)
+	chunks, chunksId, chunkIndex, logger, err := ns.validateAndGetChunkRequestInfo(chunkReq)
 	if err != nil {
 		log.Printf("Unable to validate chunk request: %s", err)
 		return
@@ -68,7 +68,8 @@ func (ns *NatService) handleChunkDataRequest(chunkReq *nats.Msg) {
 
 	logger.Printf("handleChunkDataRequest: chunksId: %s, chunkIndex: %d", chunksId, chunkIndex)
 
-	responseMsg.Data = ns.chunkCache.Get(chunksId).Value()[chunkIndex]
+	// the pieces the index was validated against: a second cache lookup could find the entry expired or removed
+	responseMsg.Data = chunks[chunkIndex]
 	responseMsg.Header.Set(nats_service_common.STATUS, "200")
 	err = chunkReq.RespondMsg(&responseMsg)
 	if err != nil {
@@ -140,60 +141,64 @@ func validateChunkIntHeader(req *nats.Msg, headerName string, errStatus int) (in
 	}
 	return intHeader, nil
 }
-func (ns *NatService) validateAndGetChunkRequestInfo(chunkReq *nats.Msg) (string, int, *log.Logger, error) {
+
+// validateAndGetChunkRequestInfo answers an invalid chunk request itself (400) and returns an error; for a valid one
+// it returns the cached pieces, the chunks id, and an index within those pieces (0 <= index < len(pieces)).
+func (ns *NatService) validateAndGetChunkRequestInfo(chunkReq *nats.Msg) ([][]byte, string, int, *log.Logger, error) {
 	//check if header is not null
 	if chunkReq.Header == nil {
 		natsErr := NatsServiceError{Status: 400, ErrorMessage: "missing header", ApiStatusCode: 400}
 		errorData, err := json.Marshal(natsErr)
 		if err != nil {
-			return "", -1, nil, err
+			return nil, "", -1, nil, err
 		}
 		respMsg := nats.Msg{Data: errorData, Header: nats.Header{}}
 		respMsg.Header.Set(nats_service_common.STATUS, "400")
 		err = chunkReq.RespondMsg(&respMsg)
 		if err != nil {
-			return "", -1, nil, err
+			return nil, "", -1, nil, err
 		}
-		return "", -1, nil, errors.New("missing header")
+		return nil, "", -1, nil, errors.New("missing header")
 	}
 	chunksId, err := validateChunkStringHeader(chunkReq, nats_service_common.CHUNKS_ID, 400)
 	if err != nil {
-		return "", -1, nil, err
+		return nil, "", -1, nil, err
 	}
 	chunkIndex, err := validateChunkIntHeader(chunkReq, nats_service_common.CHUNK_INDEX, 400)
 	if err != nil {
-		return "", -1, nil, err
+		return nil, "", -1, nil, err
 	}
 
-	chunks := ns.chunkCache.Get(chunksId)
-	if chunks == nil {
+	item := ns.chunkCache.Get(chunksId)
+	if item == nil {
 		natsErr := NatsServiceError{Status: 400, ErrorMessage: fmt.Sprintf("chunksId %s is not in memory", chunkReq.Header.Get(nats_service_common.CHUNKS_ID)), ApiStatusCode: 400}
 		errorData, err := json.Marshal(natsErr)
 		if err != nil {
-			return "", -1, nil, err
+			return nil, "", -1, nil, err
 		}
 		respMsg := nats.Msg{Data: errorData, Header: nats.Header{}}
 		respMsg.Header.Set(nats_service_common.STATUS, "400")
 		err = chunkReq.RespondMsg(&respMsg)
 		if err != nil {
-			return "", -1, nil, err
+			return nil, "", -1, nil, err
 		}
-		return "", -1, nil, errors.New("CHUNKS_ID not in cache")
+		return nil, "", -1, nil, errors.New("CHUNKS_ID not in cache")
 	}
 
-	if chunkIndex > len(chunks.Value()) {
+	chunks := item.Value()
+	if chunkIndex < 0 || chunkIndex >= len(chunks) {
 		natsErr := NatsServiceError{Status: 400, ErrorMessage: fmt.Sprintf("chunkIndex %d is out of range", chunkIndex), ApiStatusCode: 400}
 		errorData, err := json.Marshal(natsErr)
 		if err != nil {
-			return "", -1, nil, err
+			return nil, "", -1, nil, err
 		}
 		respMsg := nats.Msg{Data: errorData, Header: nats.Header{}}
 		respMsg.Header.Set(nats_service_common.STATUS, "400")
 		err = chunkReq.RespondMsg(&respMsg)
 		if err != nil {
-			return "", -1, nil, err
+			return nil, "", -1, nil, err
 		}
-		return "", -1, nil, errors.New("CHUNK_INDEX out of range")
+		return nil, "", -1, nil, errors.New("CHUNK_INDEX out of range")
 	}
 	//chunksId, chunkIndex, logger, err
 	msgId := chunkReq.Header.Get(nats_service_common.MESSAGE_ID)
@@ -201,7 +206,7 @@ func (ns *NatService) validateAndGetChunkRequestInfo(chunkReq *nats.Msg) (string
 		msgId = uuid.New().String()
 	}
 
-	return chunkReq.Header.Get(nats_service_common.CHUNKS_ID), chunkIndex, createLogger(msgId), nil
+	return chunks, chunkReq.Header.Get(nats_service_common.CHUNKS_ID), chunkIndex, createLogger(msgId), nil
 
 }
 
